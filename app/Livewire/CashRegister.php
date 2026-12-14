@@ -8,6 +8,7 @@ use App\Models\CashRegisterSession;
 use App\Models\Shop;
 use App\Models\User;
 use App\Services\AuditLogger;
+use Illuminate\Support\Facades\DB;
 
 class CashRegister extends Component
 {
@@ -107,25 +108,31 @@ class CashRegister extends Component
             'note' => 'nullable|string|max:1000',
         ]);
 
-        $activeSession = CashRegisterSession::currentOpenSession();
-        if (!$activeSession) {
+        $result = DB::transaction(function () {
+            $session = CashRegisterSession::where('status', 'open')->latest('opened_at')->lockForUpdate()->first();
+            if (!$session) {
+                return null;
+            }
+            $expected = $session->calculateExpectedCash();
+            $actual = round((float) $this->closing_balance, 2);
+            $difference = round($actual - $expected, 2);
+            $session->update([
+                'closing_balance' => $actual,
+                'expected_closing_balance' => $expected,
+                'difference' => $difference,
+                'closed_by' => auth()->id(),
+                'closed_at' => now(),
+                'note' => $this->note,
+                'status' => 'closed',
+            ]);
+            return [$session, $expected, $actual, $difference];
+        }, 3);
+
+        if (!$result) {
             session()->flash('failed', __('No active register session found to close.'));
             return;
         }
-
-        $expected = $activeSession->calculateExpectedCash();
-        $actual = (float) $this->closing_balance;
-        $diff = round($actual - $expected, 2);
-
-        $activeSession->update([
-            'closing_balance' => $actual,
-            'expected_closing_balance' => $expected,
-            'difference' => $diff,
-            'closed_by' => auth()->id(),
-            'closed_at' => now(),
-            'note' => $this->note,
-            'status' => 'closed',
-        ]);
+        [$activeSession, $expected, $actual, $diff] = $result;
 
         $isDelayed = $activeSession->opened_at->startOfDay()->lt(now()->startOfDay());
         $actionName = $isDelayed ? 'register_closed_delayed' : 'register_closed';
@@ -165,7 +172,6 @@ class CashRegister extends Component
         }
 
         $currentSession = CashRegisterSession::currentOpenSession();
-        $expectedCash = $currentSession ? $currentSession->calculateExpectedCash() : 0;
         $paymentBreakdown = $currentSession ? $currentSession->calculatePaymentBreakdown() : [
             'cash' => 0.0,
             'card' => 0.0,
@@ -180,6 +186,8 @@ class CashRegister extends Component
             'bank_transfer' => ['in' => 0.0, 'out' => 0.0, 'net' => 0.0],
             'other' => ['in' => 0.0, 'out' => 0.0, 'net' => 0.0],
         ];
+
+        $expectedCash = $currentSession?->expectedCashFrom($paymentBreakdown, $methodMovements) ?? 0;
 
         $query = CashRegisterSession::with(['user', 'closedBy'])->latest('opened_at');
 

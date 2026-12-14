@@ -6,11 +6,20 @@ use Livewire\Component;
 use Livewire\WithPagination;
 use App\Models\Deposit;
 use App\Models\Customer;
+use App\Models\CashRegisterSession;
+use App\Models\MoneyMovement;
+use Illuminate\Support\Str;
 use App\Models\Shop;
 use App\Models\PaymentMethod;
 use App\Services\DepositService;
 use App\Services\PrinterManagerService;
 use App\Services\AuditLogger;
+use App\Services\Money;
+use App\Services\CheckoutAmounts;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
+use Livewire\Attributes\Locked;
 
 class Deposits extends Component
 {
@@ -24,7 +33,17 @@ class Deposits extends Component
 
     // Modal state
     public $showModal = false;
+    #[Locked]
     public $editId = null;
+    #[Locked]
+    public $collectionId = null;
+    #[Locked]
+    public string $advanceToken;
+    #[Locked]
+    public ?string $collectionToken = null;
+    public $collectionAmount = '';
+    public $collectionMethod = 'cash';
+    public $collectionReference = '';
 
     // Success / Print language selection overlay
     public $showSuccessModal = false;
@@ -46,11 +65,15 @@ class Deposits extends Component
     public $payment_method = 'cash';
     public $payment_reference = '';
     public $notes = '';
-    public $status = 'pending';
 
     // Customer suggestions
     public $customer_suggestions = [];
     public $show_customer_suggestions = false;
+
+    public function mount(): void
+    {
+        $this->advanceToken = (string) Str::uuid();
+    }
 
     protected function rules(): array
     {
@@ -59,12 +82,12 @@ class Deposits extends Component
             'customer_phone' => 'nullable|string|max:50',
             'customer_email' => 'nullable|email|max:100',
             'item_description' => 'required|string|max:1000',
-            'total_amount' => 'required|numeric|min:0',
-            'deposit_amount' => 'required|numeric|min:0',
-            'payment_method' => 'required|string|max:50',
+            'customer_id' => 'nullable|exists:customers,id',
+            'total_amount' => CheckoutAmounts::MONEY_RULE . '|gt:0',
+            'deposit_amount' => CheckoutAmounts::MONEY_RULE . '|gt:0|lte:total_amount',
+            'payment_method' => ['required', Rule::exists('payment_methods', 'code')->where('is_active', true)],
             'payment_reference' => 'nullable|string|max:255',
             'notes' => 'nullable|string|max:1000',
-            'status' => 'required|in:pending,completed,cancelled',
         ];
     }
 
@@ -92,9 +115,9 @@ class Deposits extends Component
 
     public function calculateBalance(): void
     {
-        $total = (float) ($this->total_amount ?: 0);
-        $deposit = (float) ($this->deposit_amount ?: 0);
-        $this->remaining_balance = number_format(max(0, $total - $deposit), 2, '.', '');
+        if (!$this->editId) {
+            $this->remaining_balance = Money::amount(Money::cents($this->total_amount) - Money::cents($this->deposit_amount));
+        }
     }
 
     public function selectCustomer(int $id): void
@@ -112,6 +135,7 @@ class Deposits extends Component
     public function openCreateModal(): void
     {
         $this->resetValidation();
+        $this->advanceToken = (string) Str::uuid();
         $this->reset([
             'editId',
             'customer_id',
@@ -125,13 +149,11 @@ class Deposits extends Component
             'payment_method',
             'payment_reference',
             'notes',
-            'status',
             'customer_suggestions',
             'show_customer_suggestions',
         ]);
 
         $this->payment_method = 'cash';
-        $this->status = 'pending';
         $this->showModal = true;
     }
 
@@ -152,7 +174,6 @@ class Deposits extends Component
         $this->payment_method = $deposit->payment_method;
         $this->payment_reference = $deposit->payment_reference;
         $this->notes = $deposit->notes;
-        $this->status = $deposit->status;
 
         $this->showModal = true;
     }
@@ -165,71 +186,59 @@ class Deposits extends Component
 
     public function saveDeposit(): void
     {
-        $validated = $this->validate();
-        $this->calculateBalance();
-
-        // Auto-create customer if customer doesn't exist and phone is provided
-        if (!$this->customer_id && !empty($this->customer_name)) {
-            $existing = Customer::where('name', $this->customer_name)
-                ->when($this->customer_phone, fn($q) => $q->where('phone_no', $this->customer_phone))
-                ->first();
-
-            if ($existing) {
-                $this->customer_id = $existing->id;
-            } else {
-                $newCustomer = Customer::create([
-                    'name' => $this->customer_name,
-                    'phone_no' => $this->customer_phone,
-                    'email' => $this->customer_email,
-                ]);
-                $this->customer_id = $newCustomer->id;
-            }
+        $this->authorizeAction($this->editId ? 'update' : 'create');
+        $rules = $this->rules();
+        if ($this->editId) {
+            $rules = collect($rules)->except(['total_amount', 'deposit_amount', 'payment_method', 'payment_reference'])->all();
         }
+        $this->validate($rules);
 
-        $data = [
-            'customer_id' => $this->customer_id,
-            'customer_name' => $this->customer_name,
-            'customer_phone' => $this->customer_phone,
-            'customer_email' => $this->customer_email,
-            'item_description' => $this->item_description,
-            'total_amount' => (float) $this->total_amount,
-            'deposit_amount' => (float) $this->deposit_amount,
-            'remaining_balance' => (float) $this->remaining_balance,
-            'payment_method' => $this->payment_method,
-            'payment_reference' => $this->payment_reference,
-            'notes' => $this->notes,
-            'status' => $this->status,
-        ];
+        $deposit = DB::transaction(function () {
+            $details = [
+                'customer_name' => $this->customer_name,
+                'customer_phone' => $this->customer_phone,
+                'customer_email' => $this->customer_email,
+                'item_description' => $this->item_description,
+                'notes' => $this->notes,
+            ];
+            if ($this->editId) {
+                $deposit = Deposit::lockForUpdate()->findOrFail($this->editId);
+                $deposit->update($details + ['updated_by' => auth()->id()]);
+                AuditLogger::log('deposit_updated', __('Deposit receipt #:ref updated successfully.', ['ref' => $deposit->reference_no]), $deposit);
+                return $deposit;
+            }
+
+            $register = $this->lockRegister('deposit_amount');
+            $posted = MoneyMovement::where('posting_token', $this->advanceToken)->first();
+            if ($posted) {
+                return Deposit::findOrFail($posted->deposit_id);
+            }
+            $customer = $this->customer_id ? Customer::findOrFail($this->customer_id) : Customer::firstOrCreate(
+                ['name' => $this->customer_name, 'phone_no' => $this->customer_phone ?: null],
+                ['email' => $this->customer_email ?: null]
+            );
+            $amount = Money::cents($this->deposit_amount);
+            $balance = Money::cents($this->total_amount) - $amount;
+            $deposit = Deposit::create($details + [
+                'customer_id' => $customer->id,
+                'reference_no' => Deposit::generateNextReferenceNo(),
+                'total_amount' => Money::amount(Money::cents($this->total_amount)),
+                'deposit_amount' => Money::amount($amount),
+                'remaining_balance' => Money::amount($balance),
+                'payment_method' => $this->payment_method,
+                'payment_reference' => $this->payment_reference ?: null,
+                'status' => $balance === 0 ? 'completed' : 'pending',
+                'created_by' => auth()->id(),
+            ]);
+            $this->recordPayment($register, $deposit, 'advance', $amount, $this->payment_method, $this->payment_reference, $this->advanceToken);
+            AuditLogger::log('deposit_created', __('Deposit receipt #:ref created successfully.', ['ref' => $deposit->reference_no]), $deposit);
+            return $deposit;
+        }, 3);
 
         if ($this->editId) {
-            $deposit = Deposit::findOrFail($this->editId);
-            $oldValues = $deposit->toArray();
-            $data['updated_by'] = auth()->id();
-            $deposit->update($data);
-
-            AuditLogger::log(
-                'deposit_updated',
-                "Deposit receipt #{$deposit->reference_no} updated",
-                $deposit,
-                ['old' => $oldValues, 'new' => $deposit->fresh()->toArray()]
-            );
-
             session()->flash('message', __('Deposit receipt #:ref updated successfully.', ['ref' => $deposit->reference_no]));
         } else {
-            $data['reference_no'] = Deposit::generateNextReferenceNo();
-            $data['created_by'] = auth()->id();
-            $deposit = Deposit::create($data);
-
-            AuditLogger::log(
-                'deposit_created',
-                "Deposit receipt #{$deposit->reference_no} created for {$deposit->customer_name} (Deposit: €{$deposit->deposit_amount})",
-                $deposit,
-                $deposit->toArray()
-            );
-
             session()->flash('message', __('Deposit receipt #:ref created successfully.', ['ref' => $deposit->reference_no]));
-
-            // Prompt staff for print language / receipt choices instead of auto-printing a blind specific language
             $this->lastDepositId = $deposit->id;
             $this->lastReferenceNo = $deposit->reference_no;
             $this->lastCustomerName = $deposit->customer_name;
@@ -237,7 +246,6 @@ class Deposits extends Component
             $this->lastRemainingBalance = number_format((float) $deposit->remaining_balance, 2);
             $this->showSuccessModal = true;
         }
-
         $this->closeModal();
     }
 
@@ -251,40 +259,111 @@ class Deposits extends Component
         $this->lastRemainingBalance = null;
     }
 
-    public function markCompleted(int $id): void
+    public function openCollection(int $id): void
     {
+        $this->authorizeAction('update');
         $deposit = Deposit::findOrFail($id);
-        $oldStatus = $deposit->status;
-        $deposit->update([
-            'status' => 'completed',
-            'remaining_balance' => 0.00,
-            'updated_by' => auth()->id(),
+        if ($deposit->status !== 'pending' || $deposit->applied_sale_id) {
+            return;
+        }
+
+        $this->resetValidation();
+        $this->collectionId = $id;
+        $this->collectionToken = (string) Str::uuid();
+        $this->collectionAmount = $deposit->remaining_balance;
+        $this->collectionMethod = 'cash';
+        $this->collectionReference = '';
+    }
+
+    public function closeCollection(): void
+    {
+        $this->reset(['collectionId', 'collectionAmount', 'collectionMethod', 'collectionReference', 'collectionToken']);
+    }
+
+    public function collectPayment(): void
+    {
+        $this->authorizeAction('update');
+        $this->validate([
+            'collectionId' => 'required|integer',
+            'collectionAmount' => CheckoutAmounts::MONEY_RULE . '|gt:0',
+            'collectionMethod' => ['required', Rule::exists('payment_methods', 'code')->where('is_active', true)],
+            'collectionReference' => 'nullable|string|max:255',
         ]);
 
-        AuditLogger::log(
-            'deposit_completed',
-            "Deposit #{$deposit->reference_no} marked as completed / fully settled.",
-            $deposit,
-            ['status' => 'completed', 'previous_status' => $oldStatus, 'remaining_balance' => 0.00]
-        );
+        DB::transaction(function () {
+            $register = $this->lockRegister('collectionAmount');
+            if (MoneyMovement::where('posting_token', $this->collectionToken)->exists()) {
+                return;
+            }
+            $deposit = Deposit::lockForUpdate()->findOrFail($this->collectionId);
+            $amount = Money::cents($this->collectionAmount);
+            $balance = Money::cents($deposit->remaining_balance);
+            if ($deposit->status !== 'pending' || $deposit->applied_sale_id || $amount > $balance) {
+                throw ValidationException::withMessages(['collectionAmount' => __('The payment exceeds the remaining balance or this advance is already settled.')]);
+            }
 
-        session()->flash('message', __('Deposit #:ref marked as completed and fully settled.', ['ref' => $deposit->reference_no]));
+            $this->recordPayment($register, $deposit, 'installment', $amount, $this->collectionMethod, $this->collectionReference, $this->collectionToken);
+            $remaining = $balance - $amount;
+            $deposit->update([
+                'remaining_balance' => Money::amount($remaining),
+                'status' => $remaining === 0 ? 'completed' : 'pending',
+                'updated_by' => auth()->id(),
+            ]);
+            AuditLogger::log('deposit_payment', __('Payment recorded for deposit :ref.', ['ref' => $deposit->reference_no]), $deposit, [
+                'amount' => Money::amount($amount),
+                'method' => $this->collectionMethod,
+                'remaining_balance' => $deposit->remaining_balance,
+            ]);
+        }, 3);
+
+        $this->closeCollection();
+        session()->flash('message', __('Payment recorded.'));
     }
 
     public function deleteDeposit(int $id): void
     {
-        $deposit = Deposit::findOrFail($id);
-        $ref = $deposit->reference_no;
+        $this->authorizeAction('delete');
+        DB::transaction(function () use ($id) {
+            $deposit = Deposit::lockForUpdate()->findOrFail($id);
+            if ($deposit->applied_sale_id || Money::cents($deposit->deposit_amount) > 0 || $deposit->movements()->exists()) {
+                throw ValidationException::withMessages(['deposit' => __('An advance with payments cannot be deleted.')]);
+            }
+            AuditLogger::log('deposit_deleted', __('Deposit receipt :ref deleted.', ['ref' => $deposit->reference_no]), $deposit);
+            $deposit->delete();
+        }, 3);
+        session()->flash('message', __('Entry deleted.'));
+    }
 
-        AuditLogger::log(
-            'deposit_deleted',
-            "Deposit receipt #{$ref} deleted.",
-            $deposit,
-            $deposit->toArray()
-        );
+    private function authorizeAction(string $action): void
+    {
+        abort_unless(auth()->user()->hasRole('admin') || auth()->user()->hasPermissionTo("deposits:{$action}"), 403);
+    }
 
-        $deposit->delete();
-        session()->flash('message', __('Deposit receipt #:ref deleted successfully.', ['ref' => $ref]));
+    private function lockRegister(string $field): CashRegisterSession
+    {
+        $register = CashRegisterSession::where('status', 'open')->latest('opened_at')->lockForUpdate()->first();
+        if (!$register || !$register->opened_at->isToday()) {
+            throw ValidationException::withMessages([$field => __('Open today’s cash register before recording a payment.')]);
+        }
+        return $register;
+    }
+
+    private function recordPayment(CashRegisterSession $register, Deposit $deposit, string $kind, int $amount, string $method, ?string $reference, string $token): void
+    {
+        $reason = __('Customer advance :ref', ['ref' => $deposit->reference_no]);
+        if (filled($reference)) {
+            $reason .= ' · ' . trim($reference);
+        }
+        $register->moneyMovements()->create([
+            'deposit_id' => $deposit->id,
+            'posting_token' => $token,
+            'deposit_payment_type' => $kind,
+            'type' => 'in',
+            'payment_method' => $method,
+            'amount' => Money::amount($amount),
+            'reason' => $reason,
+            'user_id' => auth()->id(),
+        ]);
     }
 
     public function printDepositReceipt(int $id, ?string $locale = null): void
@@ -324,7 +403,7 @@ class Deposits extends Component
             return view('includes.unauthorized');
         }
 
-        $query = Deposit::with(['customer', 'createdBy'])->orderBy('created_at', 'desc');
+        $query = Deposit::with(['customer', 'createdBy', 'movements', 'appliedSale'])->orderBy('created_at', 'desc');
 
         if (!empty($this->search)) {
             $term = trim($this->search);
@@ -352,7 +431,7 @@ class Deposits extends Component
 
         // Summary KPI Metrics
         $totalPendingCount = Deposit::where('status', 'pending')->count();
-        $totalDepositCollected = Deposit::where('status', 'pending')->sum('deposit_amount');
+        $totalDepositCollected = Money::amount(Deposit::whereNull('applied_sale_id')->where('status', '!=', 'cancelled')->with('movements')->get()->sum(fn ($deposit) => $deposit->receivedCents()));
         $totalRemainingDue = Deposit::where('status', 'pending')->sum('remaining_balance');
         $totalCompletedCount = Deposit::where('status', 'completed')->count();
 

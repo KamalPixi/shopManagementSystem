@@ -54,6 +54,12 @@
 
 </head>
 <body>
+    @if (($methodAmount ?? null) !== null && $methodFilter !== 'split')
+        <p>{{ $methodFilter === 'advance' ? __('Advances Applied') : __('Received via :method', ['method' => __(ucfirst(str_replace('_', ' ', $methodFilter)))]) }}
+            {{ $shop?->currency['symbol'] ?? '€' }}{{ number_format((float) $methodAmount, 2) }}
+        </p>
+    @endif
+
 
     <!-- Company Info -->
     <div class="text-center company-info">

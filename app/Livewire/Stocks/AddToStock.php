@@ -11,6 +11,11 @@ use App\Models\Product;
 use App\Models\Attribute;
 use App\Models\ProductVariation;
 use App\Models\PaymentMethod;
+use App\Services\PurchaseService;
+use App\Services\Money;
+use App\Services\AuditLogger;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 class AddToStock extends Component
 {
@@ -41,7 +46,6 @@ class AddToStock extends Component
     public $purchase_date;
     public $payment_method_id;
     public $payment_reference;
-    public $payment_status = 'unpaid';
     public $paid_amount = 0;
 
     // helper property
@@ -51,14 +55,18 @@ class AddToStock extends Component
     public $variations = [];
 
     protected $rules = [
-        'purchase_price' => 'required|numeric|min:0',
-        'quantity' => 'required|numeric|min:0',
+        'purchase_price' => 'required|numeric|decimal:0,2|min:0|max:99999999.99',
+        'quantity' => 'required|integer|min:0',
         'supplier_id' => 'nullable|integer|exists:suppliers,id',
         'purchase_date' => 'required|date_format:Y-m-d',
         'payment_method_id' => 'nullable|exists:payment_methods,id',
         'payment_reference' => 'nullable|string|max:255',
-        'payment_status' => 'required|in:unpaid,partial,paid',
-        'paid_amount' => 'nullable|numeric|min:0',
+        'paid_amount' => 'nullable|numeric|decimal:0,2|min:0|max:99999999.99',
+        'variations' => 'array',
+        'variations.*.id' => 'required|integer|distinct',
+        'variations.*.add_quantity' => 'nullable|integer|min:0',
+        'variations.*.add_purchase_price' => 'nullable|numeric|decimal:0,2|min:0|max:99999999.99',
+        'variations.*.supplier_id' => 'nullable|integer|exists:suppliers,id',
         'productAttributes' => 'nullable|array',
         'productAttributes.*' => 'nullable|array',
         'productAttributes.*.name' => 'nullable|string|max:100',
@@ -102,7 +110,7 @@ class AddToStock extends Component
             'serial_no' => $product->serial_no,
             'sku' => $product->sku,
             'price' => $product->price,
-            'purchase_price' => $latestPurchase?->purchase_price ?? 0,
+            'purchase_price' => $product->purchase_price,
             'quantity' => 0,
             'current_quantity' => $product->quantity,
             'remark' => $product->remark,
@@ -127,120 +135,89 @@ class AddToStock extends Component
         }
     }
 
-    public function create() {
+    public function create()
+    {
+        abort_unless(auth()->user()->hasPermissionTo('stock:create'), 403);
         $validated = $this->validate();
-
-        // dd($validated);
-
-        $product = Product::findBySkuSerialOrModel($this->identifier);
-        $variation = null;
-        $bulkQuantity = 0;
-        if ($this->has_variations) {
-            $bulkRows = collect($this->variations)->filter(fn ($row) => (int) ($row['add_quantity'] ?? 0) > 0);
-            if ($bulkRows->isEmpty()) {
-                $this->addError('variations', __('Enter a quantity for at least one variation.'));
-                return;
-            }
-            foreach ($bulkRows as $row) {
-                $dbVariation = ProductVariation::where('product_id', $product->id)->find($row['id'] ?? null);
-                if (!$dbVariation) continue;
-                $qty = (int) $row['add_quantity'];
-                $dbVariation->increment('quantity', $qty);
-                $updateData = [];
-                if (isset($row['add_purchase_price']) && $row['add_purchase_price'] !== '') {
-                    $updateData['purchase_price'] = (float) $row['add_purchase_price'];
-                }
-                if (!empty($row['supplier_id'])) {
-                    $updateData['supplier_id'] = (int) $row['supplier_id'];
-                }
-                if (!empty($updateData)) {
-                    $dbVariation->update($updateData);
-                }
-                $bulkQuantity += $qty;
-            }
-            if ($bulkQuantity < 1) {
-                $this->addError('variations', __('Enter a valid quantity for at least one variation.'));
-                return;
-            }
-            $validated['quantity'] = $bulkQuantity;
+        $matched = Product::findBySkuSerialOrModel($this->identifier);
+        if (!$matched) {
+            throw ValidationException::withMessages(['identifier' => __('Select a product before receiving stock.')]);
         }
 
-        $newAttributes = collect($this->productAttributes)->map(function ($att) {
-            $values = collect(explode(',', strtolower($att['values'])))
-            ->filter(fn($v) => !empty($v))
-            ->toArray();
-
-            return [
-                'name' => strtolower($att['name']),
-                'values' => $values,
-            ];
-        })->toArray();
-
-        // create product purchase record
-        $product->productPurchases()->create([
-            'supplier_id' => !empty($validated['supplier_id']) ? $validated['supplier_id'] : null,
-            'purchase_date' => !empty($validated['purchase_date']) ? $validated['purchase_date'] : null,
-            'payment_method_id' => $validated['payment_method_id'] ?? null,
-            'payment_reference' => $validated['payment_reference'] ?? null,
-            'payment_status' => $validated['payment_status'] ?? 'unpaid',
-            'paid_amount' => $validated['paid_amount'] ?? 0,
-            'purchase_price' => !empty($validated['purchase_price']) ? $validated['purchase_price'] : 0,
-            'quantity' => $validated['quantity'],
-            'attributes_and_values' => $newAttributes,
-            'created_by' => auth()->user()->id,
-        ]);
-
-        // merge attributes
-        $attributes = collect($product->attributes_and_values);
-        foreach ($newAttributes as $newAttribute) {
-            // Check if the attribute already exists
-            $existingAttribute = $attributes->firstWhere('name', $newAttribute['name']);
-        
-            if ($existingAttribute) {
-                // If the attribute exists, add missing values
-                $attributes = $attributes->map(function ($attribute) use ($newAttribute) {
-                    if ($attribute['name'] === $newAttribute['name']) {
-                        // Merge values, remove duplicates, and re-index
-                        $attribute['values'] = collect($attribute['values'])
-                            ->merge($newAttribute['values'])
-                            ->unique()
-                            ->values()
-                            ->toArray();
+        DB::transaction(function () use ($matched, $validated) {
+            $register = PurchaseService::registerForPayment(Money::cents($validated['paid_amount'] ?? 0));
+            $product = Product::lockForUpdate()->findOrFail($matched->id);
+            $supplierId = ($validated['supplier_id'] ?? null) ?: null;
+            $lines = [];
+            if ($product->has_variations) {
+                $variations = $product->variations()->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+                foreach ($validated['variations'] ?? [] as $row) {
+                    $quantity = (int) ($row['add_quantity'] ?? 0);
+                    if ($quantity === 0) {
+                        continue;
                     }
-                    return $attribute;
-                });
-            } else {
-                // If the attribute doesn't exist, add it
-                $attributes->push($newAttribute);
+                    $variation = $variations->get($row['id']);
+                    if (!$variation) {
+                        throw ValidationException::withMessages(['variations' => __('A variation no longer belongs to this product.')]);
+                    }
+                    $cost = filled($row['add_purchase_price'] ?? null) ? $row['add_purchase_price'] : $variation->purchase_price;
+                    $rowSupplierId = ($row['supplier_id'] ?? null) ?: $supplierId ?: $variation->supplier_id;
+                    $variation->increment('quantity', $quantity, ['purchase_price' => $cost, 'supplier_id' => $rowSupplierId]);
+                    $lines[] = [
+                        'product_variation_id' => $variation->id,
+                        'supplier_id' => $rowSupplierId,
+                        'description' => $variation->variation_name,
+                        'quantity' => $quantity,
+                        'purchase_price' => $cost,
+                    ];
+                }
+            } elseif ($validated['quantity'] > 0) {
+                $lines[] = [
+                    'supplier_id' => $supplierId,
+                    'description' => $product->name,
+                    'quantity' => (int) $validated['quantity'],
+                    'purchase_price' => $validated['purchase_price'],
+                ];
             }
-        }  
-        $attributes = $attributes->filter(function ($attribute) {
-            return !empty($attribute['name']); // Keep attributes with non-empty 'name'
-        })->values()->toArray();   
 
-        $product->update([
-            'quantity' => $product->quantity + ($this->has_variations ? $bulkQuantity : $validated['quantity']),
-            'attributes_and_values' => $attributes,
-            'purchase_price' => $validated['purchase_price'],
-            'updated_by' => auth()->id(),
-        ]);
+            if (!$lines) {
+                throw ValidationException::withMessages([
+                    $product->has_variations ? 'variations' : 'quantity' => __('Enter a quantity to receive.'),
+                ]);
+            }
 
-        \App\Services\AuditLogger::log(
-            'added_to_stock',
-            __(':user added :qty units to stock for [:name] (SKU: :sku)', [
-                'user' => auth()->user()->name,
-                'qty' => $validated['quantity'],
-                'name' => $product->name,
-                'sku' => $product->sku
-            ]),
-            $product,
-            ['added_qty' => $validated['quantity'], 'new_total_qty' => $product->quantity]
-        );
+            $attributes = collect($product->attributes_and_values)->keyBy('name');
+            $newAttributes = collect($validated['productAttributes'] ?? [])
+                ->filter(fn ($attribute) => filled($attribute['name'] ?? null))
+                ->map(function ($attribute) use ($attributes) {
+                    $name = strtolower(trim($attribute['name']));
+                    $values = array_values(array_filter(array_map('trim', explode(',', strtolower($attribute['values'])))));
+                    $attributes[$name] = ['name' => $name, 'values' => array_values(array_unique(array_merge($attributes[$name]['values'] ?? [], $values)))];
+                    return ['name' => $name, 'values' => $values];
+                })->values()->all();
+            $quantity = array_sum(array_column($lines, 'quantity'));
+            $product->update([
+                'quantity' => $product->quantity + $quantity,
+                'attributes_and_values' => $attributes->values()->all(),
+                'purchase_price' => $product->has_variations ? $product->purchase_price : $validated['purchase_price'],
+                'updated_by' => auth()->id(),
+            ]);
 
+            PurchaseService::recordReceipt($product, $lines, $validated + [
+                'sale_price' => $product->price,
+                'attributes_and_values' => $newAttributes,
+            ], $register);
+
+            AuditLogger::log('added_to_stock', __('Received :qty units for :name.', ['qty' => $quantity, 'name' => $product->name]), $product, [
+                'added_qty' => $quantity,
+                'new_total_qty' => $product->quantity,
+            ]);
+        }, 3);
+
+        $this->findProduct();
+        $this->reset(['paid_amount', 'payment_method_id', 'payment_reference']);
         session()->flash('success', __('Added to stock.'));
     }
-    
-
 
     public function addAttributeField() {
         $this->productAttributes[] = [

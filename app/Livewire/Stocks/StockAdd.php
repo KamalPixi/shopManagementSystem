@@ -12,6 +12,10 @@ use App\Models\ProductVariation;
 use App\Models\PaymentMethod;
 use App\Services\AuditLogger;
 use App\Services\VariationGenerator;
+use App\Services\PurchaseService;
+use App\Services\Money;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 class StockAdd extends Component
 {
@@ -37,7 +41,6 @@ class StockAdd extends Component
     public $purchase_date;
     public $payment_method_id;
     public $payment_reference;
-    public $payment_status = 'unpaid';
     public $paid_amount = 0;
 
     // New requested fields
@@ -65,7 +68,7 @@ class StockAdd extends Component
             'sku' => 'required|string|max:100|unique:products,sku',
             'price' => $this->has_variations ? 'nullable|numeric|min:0' : 'required|numeric|min:0',
             'purchase_price' => $this->has_variations ? 'nullable|numeric|min:0' : 'required|numeric|min:0',
-            'quantity' => $this->has_variations ? 'nullable|numeric|min:0' : 'required|numeric|min:0',
+            'quantity' => $this->has_variations ? 'nullable|integer|min:0' : 'required|integer|min:0',
             'is_vatable' => 'present|boolean',
             'low_stock_threshold' => 'nullable|integer|min:0',
             'has_variations' => 'boolean',
@@ -75,8 +78,7 @@ class StockAdd extends Component
             'purchase_date' => 'nullable|date_format:Y-m-d',
             'payment_method_id' => 'nullable|exists:payment_methods,id',
             'payment_reference' => 'nullable|string|max:255',
-            'payment_status' => 'required|in:unpaid,partial,paid',
-            'paid_amount' => 'nullable|numeric|min:0',
+            'paid_amount' => 'nullable|numeric|decimal:0,2|min:0|max:99999999.99',
             'productAttributes' => 'nullable|array',
             'productAttributes.*' => 'nullable|array',
             'productAttributes.*.name' => 'nullable|string|max:100',
@@ -304,6 +306,7 @@ class StockAdd extends Component
     }
 
     public function create() {
+        abort_unless(auth()->user()->hasPermissionTo('stock:create'), 403);
         $this->validateSerialNumbers();
         $validated = $this->validate();
 
@@ -345,53 +348,70 @@ class StockAdd extends Component
         $validated['has_variations'] = (bool) $this->has_variations;
         $validated['low_stock_threshold'] = !is_null($this->low_stock_threshold) && $this->low_stock_threshold !== '' ? (int) $this->low_stock_threshold : null;
 
-        $product = Product::create($validated);
-
-        // Save variations if enabled
-        if ($this->has_variations && count($this->variations) > 0) {
-            foreach ($this->variations as $var) {
-                $product->variations()->create([
-                    'variation_name' => trim($var['variation_name']),
-                    'supplier_id' => !empty($var['supplier_id']) ? (int) $var['supplier_id'] : (!empty($validated['supplier_id']) ? (int) $validated['supplier_id'] : null),
-                    'attributes_and_values' => $var['attributes_and_values'] ?? [],
-                    'sku' => !empty($var['sku']) ? trim($var['sku']) : null,
-                    'serial_no' => !empty($var['serial_no']) ? trim($var['serial_no']) : null,
-                    'price' => (float) $var['price'],
-                    'purchase_price' => (float) ($var['purchase_price'] ?? 0),
-                    'quantity' => (int) $var['quantity'],
-                    'low_stock_threshold' => !empty($var['low_stock_threshold']) ? (int) $var['low_stock_threshold'] : null,
-                    'created_by' => auth()->id(),
-                ]);
-            }
+        if ($this->has_variations && !$this->variations) {
+            throw ValidationException::withMessages(['variations' => __('Add at least one variation.')]);
         }
 
-        // Create purchase record
-        $product->productPurchases()->create([
-            'supplier_id' => !empty($validated['supplier_id']) ? $validated['supplier_id'] : null,
-            'purchase_date' => !empty($validated['purchase_date']) ? $validated['purchase_date'] : null,
-            'payment_method_id' => $validated['payment_method_id'] ?? null,
-            'payment_reference' => $validated['payment_reference'] ?? null,
-            'payment_status' => $validated['payment_status'] ?? 'unpaid',
-            'paid_amount' => $validated['paid_amount'] ?? 0,
-            'purchase_price' => !empty($validated['purchase_price']) ? $validated['purchase_price'] : 0,
-            'sale_price' => $validated['price'],
-            'quantity' => $validated['quantity'] ?? 0,
-            'attributes_and_values' => $attributeArray,
-            'created_by' => auth()->id(),
-        ]);
+        DB::transaction(function () use ($validated, $attributeArray) {
+            $register = PurchaseService::registerForPayment(Money::cents($validated['paid_amount'] ?? 0));
+            $product = Product::create($validated);
+            $purchaseLines = [];
 
-        AuditLogger::log(
-            'created_product',
-            __(':user created new product [:name] (SKU: :sku, Qty: :qty, VAT: :vat)', [
-                'user' => auth()->user()->name,
-                'name' => $product->name,
-                'sku' => $product->sku,
-                'qty' => $product->quantity,
-                'vat' => $product->is_vatable ? 'Yes' : 'No'
-            ]),
-            $product,
-            ['price' => $product->price, 'quantity' => $product->quantity, 'has_variations' => $this->has_variations]
-        );
+            // Save variations if enabled
+            if ($this->has_variations && count($this->variations) > 0) {
+                foreach ($this->variations as $var) {
+                    $variation = $product->variations()->create([
+                        'variation_name' => trim($var['variation_name']),
+                        'supplier_id' => !empty($var['supplier_id']) ? (int) $var['supplier_id'] : (!empty($validated['supplier_id']) ? (int) $validated['supplier_id'] : null),
+                        'attributes_and_values' => $var['attributes_and_values'] ?? [],
+                        'sku' => !empty($var['sku']) ? trim($var['sku']) : null,
+                        'serial_no' => !empty($var['serial_no']) ? trim($var['serial_no']) : null,
+                        'price' => (float) $var['price'],
+                        'purchase_price' => (float) ($var['purchase_price'] ?? 0),
+                        'quantity' => (int) $var['quantity'],
+                        'low_stock_threshold' => !empty($var['low_stock_threshold']) ? (int) $var['low_stock_threshold'] : null,
+                        'created_by' => auth()->id(),
+                    ]);
+                    $purchaseLines[] = [
+                        'product_variation_id' => $variation->id,
+                        'supplier_id' => $variation->supplier_id,
+                        'description' => $variation->variation_name,
+                        'quantity' => $variation->quantity,
+                        'purchase_price' => $variation->purchase_price,
+                    ];
+                }
+            } else {
+                $purchaseLines[] = [
+                    'supplier_id' => ($validated['supplier_id'] ?? null) ?: null,
+                    'description' => $product->name,
+                    'quantity' => $product->quantity,
+                    'purchase_price' => $product->purchase_price,
+                ];
+            }
+
+            PurchaseService::recordReceipt($product, $purchaseLines, [
+                'purchase_date' => $validated['purchase_date'] ?? null,
+                'sale_price' => $product->price,
+                'attributes_and_values' => $attributeArray,
+                'paid_amount' => $validated['paid_amount'] ?? 0,
+                'payment_method_id' => ($validated['payment_method_id'] ?? null) ?: null,
+                'payment_reference' => $validated['payment_reference'] ?? null,
+            ], $register);
+
+            AuditLogger::log(
+                'created_product',
+                __(':user created new product [:name] (SKU: :sku, Qty: :qty, VAT: :vat)', [
+                    'user' => auth()->user()->name,
+                    'name' => $product->name,
+                    'sku' => $product->sku,
+                    'qty' => $product->quantity,
+                    'vat' => $product->is_vatable ? 'Yes' : 'No'
+                ]),
+                $product,
+                ['price' => $product->price, 'quantity' => $product->quantity, 'has_variations' => $this->has_variations]
+            );
+
+        }, 3);
 
         $this->reset();
         $this->productAttributes = [

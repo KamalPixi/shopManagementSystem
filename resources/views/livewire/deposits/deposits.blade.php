@@ -118,7 +118,7 @@
     </div>
     @endif
 
-    <div wire:loading.flex wire:target="saveDeposit,markCompleted,deleteDeposit">
+    <div wire:loading.flex wire:target="saveDeposit,collectPayment,deleteDeposit">
         @include('includes.spinner')
     </div>
 
@@ -147,7 +147,7 @@
                         <i class="fa-solid fa-hand-holding-dollar fs-4"></i>
                     </div>
                     <div>
-                        <span class="text-muted small text-uppercase fw-bold">{{ __('Advance Collected') }}</span>
+                        <span class="text-muted small text-uppercase fw-bold">{{ __('Unapplied Advances Received') }}</span>
                         <h4 class="fw-bold mb-0 text-success">{{ $currencySymbol }}{{ number_format($totalDepositCollected, 2) }}</h4>
                     </div>
                 </div>
@@ -319,7 +319,9 @@
                                 </td>
 
                                 <td class="text-center">
-                                    @if ($deposit->status === 'completed')
+                                    @if ($deposit->appliedSale)
+                                        <a href="{{ route('sales.show', $deposit->appliedSale->id) }}" class="badge bg-info text-dark">{{ $deposit->appliedSale->receipt_no }}</a>
+                                    @elseif ($deposit->status === 'completed')
                                         <span class="badge bg-primary text-white" style="font-size: 0.68rem;">
                                             <i class="fa-solid fa-check me-1"></i>{{ __('Completed') }}
                                         </span>
@@ -350,10 +352,10 @@
                                                 </a>
                                             </li>
 
-                                            @if ($deposit->status === 'pending')
+                                            @if ($deposit->status === 'pending' && !$deposit->applied_sale_id)
                                                 <li>
-                                                    <a class="dropdown-item text-success py-2" href="#" wire:click.prevent="markCompleted({{ $deposit->id }})" wire:confirm="{{ __('Mark this deposit as completed and fully settled?') }}">
-                                                        <i class="fa-solid fa-circle-check pe-2"></i>{{ __('Mark as Settled / Picked Up') }}
+                                                    <a class="dropdown-item text-success py-2" href="#" wire:click.prevent="openCollection({{ $deposit->id }})">
+                                                        <i class="fa-solid fa-circle-check pe-2"></i>{{ __('Record Payment') }}
                                                     </a>
                                                 </li>
                                             @endif
@@ -455,6 +457,36 @@
         </div>
     </div>
 
+    @if ($collectionId)
+        <div class="modal d-block" role="dialog" aria-modal="true" aria-labelledby="collect-payment-title" style="background:rgba(0,0,0,.4)">
+            <div class="modal-dialog modal-dialog-centered">
+                <form wire:submit="collectPayment" class="modal-content">
+                    <div class="modal-header"><h5 class="modal-title" id="collect-payment-title">{{ __('Record Advance Payment') }}</h5></div>
+                    <div class="modal-body">
+                        <label for="collection-amount">{{ __('Amount received') }}</label>
+                        <input id="collection-amount" wire:model="collectionAmount" type="number" min="0.01" step="0.01" class="form-control mb-2" required>
+                        @error('collectionAmount') <p class="text-danger">{{ $message }}</p> @enderror
+                        <label for="collection-method">{{ __('Payment Method') }}</label>
+                        <select id="collection-method" wire:model="collectionMethod" class="form-select mb-2" required>
+                            @foreach ($paymentMethods as $method)
+                                <option value="{{ $method->code }}">{{ __($method->name) }}</option>
+                            @endforeach
+                        </select>
+                        @error('collectionMethod') <p class="text-danger">{{ $message }}</p> @enderror
+                        <label for="collection-reference">{{ __('Payment Reference') }}</label>
+                        <input id="collection-reference" wire:model="collectionReference" maxlength="255" class="form-control">
+                    </div>
+                    <div class="modal-footer">
+                        <button type="button" wire:click="closeCollection" class="btn btn-outline-secondary">{{ __('Cancel') }}</button>
+                        <button type="submit" wire:loading.attr="disabled" class="btn btn-primary">{{ __('Record Payment') }}</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    @endif
+
+    @error('deposit') <div class="alert alert-danger">{{ $message }}</div> @enderror
+
     {{-- Create / Edit Deposit Modal --}}
     @if ($showModal)
         <div class="modal fade show d-block" tabindex="-1" style="background: rgba(15, 23, 42, 0.65);" aria-modal="true" role="dialog">
@@ -527,7 +559,7 @@
                                         <label class="small fw-semibold mb-1">{{ __('Total Agreed Amount') }} <span class="text-danger">*</span></label>
                                         <div class="input-group input-group-sm">
                                             <span class="input-group-text">{{ $currencySymbol }}</span>
-                                            <input wire:model.live="total_amount" type="number" step="0.01" min="0" class="form-control text-end fw-bold font-monospace @error('total_amount') is-invalid @enderror" placeholder="0.00">
+                                            <input wire:model.live="total_amount" @readonly($editId) type="number" step="0.01" min="0" class="form-control text-end fw-bold font-monospace @error('total_amount') is-invalid @enderror" placeholder="0.00">
                                         </div>
                                         @error('total_amount') <div class="text-danger small mt-1">{{ $message }}</div> @enderror
                                     </div>
@@ -536,7 +568,7 @@
                                         <label class="small fw-semibold mb-1 text-success">{{ __('Deposit Amount Paid') }} <span class="text-danger">*</span></label>
                                         <div class="input-group input-group-sm">
                                             <span class="input-group-text bg-success-subtle text-success">{{ $currencySymbol }}</span>
-                                            <input wire:model.live="deposit_amount" type="number" step="0.01" min="0" class="form-control text-end fw-bold text-success font-monospace @error('deposit_amount') is-invalid @enderror" placeholder="0.00">
+                                            <input wire:model.live="deposit_amount" @readonly($editId) type="number" step="0.01" min="0" class="form-control text-end fw-bold text-success font-monospace @error('deposit_amount') is-invalid @enderror" placeholder="0.00">
                                         </div>
                                         @error('deposit_amount') <div class="text-danger small mt-1">{{ $message }}</div> @enderror
                                     </div>
@@ -555,27 +587,19 @@
                             <div class="row g-3 mb-2">
                                 <div class="col-md-4 col-6">
                                     <label class="small fw-semibold mb-1">{{ __('Payment Method') }} <span class="text-danger">*</span></label>
-                                    <select wire:model="payment_method" class="form-select form-select-sm">
-                                        <option value="cash">{{ __('Cash') }}</option>
-                                        <option value="card">{{ __('Card') }}</option>
-                                        <option value="bank_transfer">{{ __('Bank Transfer') }}</option>
-                                        <option value="other">{{ __('Other') }}</option>
+                                    <select wire:model="payment_method" @disabled($editId) class="form-select form-select-sm">
+                                        @foreach ($paymentMethods as $method)
+                                            <option value="{{ $method->code }}">{{ __($method->name) }}</option>
+                                        @endforeach
                                     </select>
+                                    @error('payment_method') <p class="text-danger small">{{ $message }}</p> @enderror
                                 </div>
 
                                 <div class="col-md-4 col-6">
                                     <label class="small fw-semibold mb-1">{{ __('Payment Reference') }} <small class="text-muted">({{ __('Optional') }})</small></label>
-                                    <input wire:model="payment_reference" type="text" class="form-control form-control-sm">
+                                    <input wire:model="payment_reference" @readonly($editId) type="text" class="form-control form-control-sm">
                                 </div>
 
-                                <div class="col-md-4 col-12">
-                                    <label class="small fw-semibold mb-1">{{ __('Status') }}</label>
-                                    <select wire:model="status" class="form-select form-select-sm">
-                                        <option value="pending">{{ __('Pending / Active') }}</option>
-                                        <option value="completed">{{ __('Completed / Settled') }}</option>
-                                        <option value="cancelled">{{ __('Cancelled') }}</option>
-                                    </select>
-                                </div>
                             </div>
 
                             <div class="mb-1">

@@ -102,8 +102,8 @@
 <body>
     @php
         $receiptRows = \App\Services\SaleReceiptAmounts::forSale($sale);
-        $gstPercent = (float) ($shop?->gst_percent ?? 0);
-        $usesInclusivePrices = (float) $sale->gst > 0 && abs((float) $sale->total_price - $sale->saleItems->sum(fn ($item) => (float) $item->total)) < 0.02;
+        $gstPercent = $sale->recordedTaxRate();
+        $usesInclusivePrices = (float) $sale->gst > 0 && !$sale->usesTaxExclusivePrices();
         $hasVatItems = $sale->saleItems->contains(fn ($item) => (bool) $item->is_vatable && $gstPercent > 0);
         $hasNonVatItems = $sale->saleItems->contains(fn ($item) => !(bool) $item->is_vatable);
         $configuredTaxLabel = $shop?->tax_label ?: 'VAT';
@@ -119,6 +119,7 @@
             'bank_transfer' => __('Bank transfer'),
             'mobile_payment' => __('Mobile payment'),
             'other' => __('Other'),
+            'advance' => __('Customer Advance'),
             default => ucfirst(str_replace('_', ' ', $sale->payment_method)),
         };
     @endphp

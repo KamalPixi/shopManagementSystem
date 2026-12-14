@@ -24,6 +24,7 @@ class SalePayment extends Model
             'card' => __('Card'),
             'bank_transfer' => __('Bank transfer'),
             'other' => __('Other'),
+            'advance' => __('Customer Advance'),
             default => ucfirst(str_replace('_', ' ', $this->payment_method)),
         };
     }

@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
+use App\Services\Money;
 
 class CashRegisterSession extends Model
 {
@@ -75,41 +76,19 @@ class CashRegisterSession extends Model
      */
     public function calculateExpectedCash(): float
     {
-        $opening = (float) $this->opening_balance;
+        if ($this->status === 'closed' && $this->expected_closing_balance !== null) {
+            return (float) $this->expected_closing_balance;
+        }
+        return $this->expectedCashFrom($this->calculatePaymentBreakdown(), $this->calculateMethodMovementsBreakdown());
+    }
 
-        // Cash sales in this session (including cash portion of split payments)
-        $saleIds = $this->sales()->pluck('id');
-        $hasPayments = SalePayment::whereIn('sale_id', $saleIds)->exists();
-
-        if ($hasPayments) {
-            $cashSales = (float) SalePayment::whereIn('sale_id', $saleIds)
-                ->where('payment_method', 'cash')
-                ->sum('amount');
-        } else {
-            $cashSales = (float) $this->sales()
-                ->where('payment_method', 'cash')
-                ->sum('total_price');
+    public function expectedCashFrom(array $payments, array $movements): float
+    {
+        if ($this->status === 'closed' && $this->expected_closing_balance !== null) {
+            return (float) $this->expected_closing_balance;
         }
 
-        // Cash In movements (physical cash only)
-        $cashIn = (float) $this->moneyMovements()
-            ->where('type', 'in')
-            ->where(function ($q) {
-                $q->where('payment_method', 'cash')
-                  ->orWhereNull('payment_method');
-            })
-            ->sum('amount');
-
-        // Cash Out movements (physical cash only)
-        $cashOut = (float) $this->moneyMovements()
-            ->where('type', 'out')
-            ->where(function ($q) {
-                $q->where('payment_method', 'cash')
-                  ->orWhereNull('payment_method');
-            })
-            ->sum('amount');
-
-        return round($opening + $cashSales + $cashIn - $cashOut, 2);
+        return (Money::cents($this->opening_balance) + Money::cents($payments['cash']) + Money::cents($movements['cash']['net'])) / 100;
     }
 
     /**
@@ -128,13 +107,13 @@ class CashRegisterSession extends Model
             ];
         }
 
-        $movements = $this->moneyMovements;
+        $movements = $this->moneyMovements()->get();
         foreach ($movements as $movement) {
             $method = strtolower($movement->payment_method ?: 'cash');
             if (!isset($result[$method])) {
                 $result[$method] = ['in' => 0.0, 'out' => 0.0, 'net' => 0.0];
             }
-            $amt = (float) $movement->amount;
+            $amt = Money::cents($movement->amount);
             if ($movement->type === 'in') {
                 $result[$method]['in'] += $amt;
                 $result[$method]['net'] += $amt;
@@ -144,7 +123,7 @@ class CashRegisterSession extends Model
             }
         }
 
-        return $result;
+        return array_map(fn ($row) => array_map(fn ($cents) => $cents / 100, $row), $result);
     }
 
     /**
@@ -152,57 +131,20 @@ class CashRegisterSession extends Model
      */
     public function calculatePaymentBreakdown(): array
     {
-        $saleIds = $this->sales()->pluck('id');
-
-        $breakdown = [
-            'cash' => 0.0,
-            'card' => 0.0,
-            'bank_transfer' => 0.0,
-            'other' => 0.0,
-            'total_sales' => 0.0,
-            'non_cash_total' => 0.0,
-        ];
-
-        if ($saleIds->isEmpty()) {
-            return $breakdown;
-        }
-
-        $payments = SalePayment::whereIn('sale_id', $saleIds)->get();
-
-        if ($payments->isNotEmpty()) {
-            foreach ($payments as $payment) {
-                $method = strtolower($payment->payment_method ?: 'cash');
-                $amt = (float) $payment->amount;
-
-                if (!isset($breakdown[$method])) {
-                    $breakdown[$method] = 0.0;
+        $breakdown = array_fill_keys(['cash', 'card', 'bank_transfer', 'other', 'advance', 'total_sales', 'non_cash_total'], 0);
+        foreach ($this->sales()->with('payments')->get() as $sale) {
+            $breakdown['total_sales'] += Money::cents($sale->total_price);
+            foreach ($sale->paymentAmounts() as $method => $cents) {
+                if (in_array($method, ['total_sales', 'non_cash_total'], true)) {
+                    $method = 'other';
                 }
-                $breakdown[$method] += $amt;
-                $breakdown['total_sales'] += $amt;
-                if ($method !== 'cash') {
-                    $breakdown['non_cash_total'] += $amt;
-                }
-            }
-        } else {
-            $sales = $this->sales()->get();
-            foreach ($sales as $sale) {
-                $method = strtolower($sale->payment_method ?: 'cash');
-                $amt = (float) $sale->total_price;
-                if (!isset($breakdown[$method])) {
-                    $breakdown[$method] = 0.0;
-                }
-                $breakdown[$method] += $amt;
-                $breakdown['total_sales'] += $amt;
-                if ($method !== 'cash') {
-                    $breakdown['non_cash_total'] += $amt;
+                $breakdown[$method] = ($breakdown[$method] ?? 0) + $cents;
+                if ($method !== 'cash' && $method !== 'advance') {
+                    $breakdown['non_cash_total'] += $cents;
                 }
             }
         }
 
-        foreach ($breakdown as $key => $val) {
-            $breakdown[$key] = round($val, 2);
-        }
-
-        return $breakdown;
+        return array_map(fn ($cents) => $cents / 100, $breakdown);
     }
 }

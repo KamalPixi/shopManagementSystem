@@ -679,7 +679,31 @@ $pendingProduct = \App\Models\Product::with('variations')->find($pendingVariatio
                             </div>
                         </div>
 
-                        @if (!$is_split_payment)
+                        <div class="mb-3">
+                            <label for="advance-reference" class="form-label small">{{ __('Customer Advance Reference') }}</label>
+                            <div class="input-group input-group-sm">
+                                <input id="advance-reference" wire:model="advanceReference" @readonly($advanceId) class="form-control" placeholder="DEP-000000">
+                                @if ($advanceId)
+                                    <button type="button" wire:click="removeAdvance" class="btn btn-outline-secondary">{{ __('Remove') }}</button>
+                                @else
+                                    <button type="button" wire:click="applyAdvance" class="btn btn-outline-primary" @disabled(!$customer_id)>{{ __('Apply Advance') }}</button>
+                                @endif
+                            </div>
+                            @if ($advanceId)
+                                <small class="text-success">{{ __('Advance applied') }} {{ $currencySymbol }}{{ number_format($advanceAmount / 100, 2) }}
+                                    · {{ __('Amount to collect') }} {{ $currencySymbol }}{{ number_format(max(0, (float) $grand_total - $advanceAmount / 100), 2) }}</small>
+                            @endif
+                            @error('advanceReference') <div class="text-danger small">{{ $message }}</div> @enderror
+                            @error('split_payments') <div class="text-danger small">{{ $message }}</div> @enderror
+                            @error('sale_items') <div class="text-danger small">{{ $message }}</div> @enderror
+                            @foreach ($errors->get('sale_items.*') as $messages)
+                                @foreach ($messages as $message) <div class="text-danger small">{{ $message }}</div> @endforeach
+                            @endforeach
+                        </div>
+
+                        @if ($advanceId && (float) $grand_total * 100 == $advanceAmount)
+                            <p class="small text-success">{{ __('The advance covers this sale.') }}</p>
+                        @elseif (!$is_split_payment)
                             <div class="mb-3">
                                 <label class="small fw-bold mb-1">{{ __('Payment Method') }} <span class="text-danger">*</span></label>
                                 <div class="btn-group w-100" role="group">
@@ -717,13 +741,13 @@ $pendingProduct = \App\Models\Product::with('variations')->find($pendingVariatio
                             @php
                                 $paidTotal = $this->getSplitPaidTotal();
                                 $remaining = $this->getSplitRemainingAmount();
-                                $isBalanced = abs($remaining) < 0.01 && $paidTotal > 0;
+                                $isBalanced = $remaining == 0;
                             @endphp
 
                             {{-- Real-time Split Balance Bar --}}
                             <div class="alert {{ $isBalanced ? 'alert-success border-success' : ($remaining > 0 ? 'alert-warning border-warning' : 'alert-danger border-danger') }} py-2 px-3 mb-3 d-flex justify-content-between align-items-center">
                                 <div>
-                                    <span class="small fw-bold d-block">{{ __('Sale Total') }}: {{ $currencySymbol }}{{ number_format((float)$grand_total, 2) }}</span>
+                                    <span class="small fw-bold d-block">{{ __('Amount to collect') }}: {{ $currencySymbol }}{{ number_format(max(0, (float) $grand_total - $advanceAmount / 100), 2) }}</span>
                                     <span class="small text-muted">{{ __('Allocated') }}: <strong>{{ $currencySymbol }}{{ number_format($paidTotal, 2) }}</strong></span>
                                 </div>
                                 <div class="text-end">
@@ -864,7 +888,7 @@ $pendingProduct = \App\Models\Product::with('variations')->find($pendingVariatio
                                         <i class="fa-solid fa-cash-register me-2 fs-5"></i> {{ __('Enter Opening Balance First') }}
                                     </button>
                                 @else
-                                    <button wire:click="sale" type="button" class="btn btn-primary flex-grow-1 py-2 fw-bold shadow-sm fs-6 d-flex align-items-center justify-content-center">
+                                    <button wire:click="sale" wire:loading.attr="disabled" wire:target="sale" type="button" class="btn btn-primary flex-grow-1 py-2 fw-bold shadow-sm fs-6 d-flex align-items-center justify-content-center">
                                         <i class="fa-solid fa-circle-check me-2 fs-5"></i> {{ __('Complete Sale (:sym:amt)', ['sym' => $currencySymbol, 'amt' => number_format((float)$grand_total, 2)]) }}
                                     </button>
                                 @endif

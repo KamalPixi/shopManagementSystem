@@ -15,6 +15,14 @@ use App\Models\PaymentMethod;
 use App\Models\CustomItem;
 use App\Models\Category;
 use App\Services\AuditLogger;
+use App\Services\CheckoutAmounts;
+use App\Services\Money;
+use App\Services\SaleInventory;
+use App\Services\SaleReceiptAmounts;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
+use Livewire\Attributes\Locked;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
@@ -22,7 +30,10 @@ class SaleEdit extends Component
 {
     use WithFileUploads;
 
+    #[Locked]
     public $sale_id;
+    #[Locked]
+    public int $saleVersion = 0;
     public $sale;
 
     public $identifier = '';
@@ -52,6 +63,10 @@ class SaleEdit extends Component
     public $payment_reference = '';
     public $payment_attachment;
     public $existing_attachment;
+    public $is_split_payment = false;
+    public $split_payments = [];
+    #[Locked]
+    public $tax_exclusive = false;
 
     // For adding custom item
     public $showCustomModal = false;
@@ -70,12 +85,11 @@ class SaleEdit extends Component
     public function mount($sale_id)
     {
         $this->sale_id = $sale_id;
-        $this->sale = Sale::with(['saleItems.product', 'saleItems.productVariation', 'customer'])->findOrFail($sale_id);
+        $this->sale = Sale::with(['saleItems.product', 'saleItems.productVariation', 'customer', 'payments'])->findOrFail($sale_id);
+        $this->saleVersion = (int) $this->sale->edit_version;
 
-        $shop = Shop::first();
-        if ($shop) {
-            $this->gst_percent = (float) $shop->gst_percent;
-        }
+        $this->gst_percent = $this->sale->recordedTaxRate();
+        $this->tax_exclusive = $this->sale->usesTaxExclusivePrices();
 
         $this->customer_id = $this->sale->customer_id;
         $this->customer_name = $this->sale->customer?->name ?? 'Walk In';
@@ -84,11 +98,17 @@ class SaleEdit extends Component
         $this->payment_method = $this->sale->payment_method ?: 'cash';
         $this->payment_reference = $this->sale->payment_reference ?: '';
         $this->existing_attachment = $this->sale->payment_attachment;
+        $this->is_split_payment = $this->sale->isSplitPayment();
+        $this->split_payments = $this->sale->payments->keyBy('payment_method')->map(fn ($payment) => [
+            'amount' => $payment->amount,
+            'reference' => $payment->reference,
+        ])->all();
+        $receiptAmounts = SaleReceiptAmounts::forSale($this->sale);
 
         $this->original_stock_quantities = [];
         $this->original_variation_quantities = [];
 
-        foreach ($this->sale->saleItems as $item) {
+        foreach ($this->sale->saleItems->values() as $index => $item) {
             $itemKey = !empty($item->product_id) ? 'prod_' . $item->product_id . ($item->product_variation_id ? '_' . $item->product_variation_id : '') : 'custom_' . $item->id;
 
             if ($item->product) {
@@ -117,6 +137,9 @@ class SaleEdit extends Component
                 'quantity' => (int) $item->quantity,
                 'attributes_and_values' => $item->attributes_and_values ?? [],
                 'total' => (float) $item->total,
+                'original_total' => Money::cents($item->total),
+                'original_vat' => Money::cents($receiptAmounts[$index]['vat']),
+                'original_taxable' => (bool) $item->is_vatable,
                 'is_vatable' => (bool) $item->is_vatable,
                 'show_warranty_on_receipt' => (bool) $item->show_warranty_on_receipt,
                 'show_serial_on_receipt' => (bool) $item->show_serial_on_receipt,
@@ -444,261 +467,167 @@ class SaleEdit extends Component
 
     protected function calculate()
     {
-        $this->subtotal = 0;
-        $vatTotal = 0;
+        $totals = CheckoutAmounts::calculate($this->sale_items, (float) $this->gst_percent, $this->tax_exclusive);
+        $this->sale_items = $totals['items'];
+        $this->subtotal = $totals['subtotal'];
+        $this->discount = $totals['discount'];
+        $this->gst = $totals['gst'];
+        $this->grand_total = $totals['grand_total'];
 
-        $this->sale_items = collect($this->sale_items)->map(function ($item) use (&$vatTotal) {
-            try {
-                $item['total'] = number_format($item['price'] * $item['quantity'], 2, '.', '');
-                $item['total'] -= (float) $item['discount'];
-                $this->subtotal += (float) $item['price'] * (int) $item['quantity'];
+        $deductVat = (bool) (Shop::first()?->settings['deduct_vat_from_profit'] ?? false);
+        $profit = collect($this->sale_items)->sum(fn ($item) => Money::cents($item['total'])
+            - Money::cents($item['purchase_price'] ?? 0) * (int) $item['quantity']
+            - ($deductVat ? Money::cents($item['vat_amount']) : 0));
+        $this->estimated_profit = Money::amount($profit);
+    }
 
-                if (!empty($item['is_vatable'])) {
-                    $vatTotal += $this->gst_percent > 0
-                        ? round((float) $item['total'] * ((float) $this->gst_percent / 100), 2)
-                        : 0;
-                }
-            } catch (\Throwable $th) {
-                return $item;
-            }
-            return $item;
-        })->toArray();
-
-        try {
-            $this->subtotal = (float) $this->subtotal;
-            $this->discount = (float) collect($this->sale_items)->sum('discount');
-            $this->gst_percent = (float) $this->gst_percent;
-
-            $this->gst = $this->gst_percent > 0
-                ? round($vatTotal, 2)
-                : 0;
-            $this->grand_total = $this->subtotal - $this->discount;
-            $this->subtotal -= $this->gst;
-        } catch (\Throwable $th) {
-            return;
-        }
-
-        $this->subtotal = number_format($this->subtotal, 2, '.', '');
-        $this->gst = number_format($this->gst, 2, '.', '');
-        $this->grand_total = number_format($this->grand_total, 2, '.', '');
-
-        $shop = Shop::first();
-        $deductVatFromProfit = (bool) ($shop?->settings['deduct_vat_from_profit'] ?? false);
-        $profitTotal = 0;
-        foreach ($this->sale_items as $itm) {
-            $cost = max(0, (float) ($itm['purchase_price'] ?? 0));
-            $price = (float) ($itm['price'] ?? 0);
-            $qty = (int) ($itm['quantity'] ?? 1);
-            $disc = (float) ($itm['discount'] ?? 0);
-            $vat = (!empty($itm['is_vatable']) && $this->gst_percent > 0 && $deductVatFromProfit)
-                ? round((float) ($itm['total'] ?? 0) * ($this->gst_percent / 100), 2)
-                : 0;
-            $profitTotal += (($price - $cost) * $qty) - $disc - $vat;
-        }
-        $this->estimated_profit = number_format($profitTotal, 2, '.', '');
+    public function fillPaymentRemainder(string $method): void
+    {
+        $other = collect($this->split_payments)->except($method)->sum(fn ($payment) => Money::cents($payment['amount'] ?? 0));
+        $this->split_payments[$method]['amount'] = Money::amount(max(0, Money::cents($this->grand_total) - $other));
     }
 
     public function updateSale()
     {
-        if (empty($this->customer_id)) {
-            $this->validate([
-                'customer_name' => 'nullable|string|max:255',
-                'customer_phone_no' => 'nullable|string|max:255',
-            ]);
-        }
-
-        if (empty($this->sale_items)) {
-            session()->flash('failed', __('No items in the sale!'));
-            return;
-        }
+        abort_unless(auth()->user()->hasPermissionTo('sales:update'), 403);
 
         $this->validate([
-            'payment_method' => 'required|exists:payment_methods,code',
+            'customer_id' => 'nullable|exists:customers,id',
+            'customer_name' => 'nullable|string|max:255',
+            'customer_phone_no' => 'nullable|string|max:255',
             'payment_reference' => 'nullable|string|max:255',
             'payment_attachment' => 'nullable|file|mimes:jpg,jpeg,png,pdf|max:3072',
             'sale_items' => 'required|array',
             'sale_items.*.item_name' => 'required|string|max:255',
-            'sale_items.*.quantity' => 'required|integer|min:1',
-            'sale_items.*.price' => 'required|numeric|min:0',
-            'sale_items.*.purchase_price' => 'nullable|numeric|min:0',
-            'sale_items.*.discount' => 'required|numeric|min:0',
-            'sale_items.*.total' => 'required|numeric',
+            'sale_items.*.quantity' => CheckoutAmounts::QUANTITY_RULE,
+            'sale_items.*.price' => CheckoutAmounts::MONEY_RULE,
+            'sale_items.*.purchase_price' => 'nullable|numeric|decimal:0,2|min:0|max:99999999.99',
+            'sale_items.*.discount' => CheckoutAmounts::MONEY_RULE,
+            'sale_items.*.product_id' => 'nullable|exists:products,id',
+            'sale_items.*.product_variation_id' => 'nullable|exists:product_variations,id',
+            'sale_items.*.category_id' => 'nullable|exists:categories,id',
+            'sale_items.*.warranty_id' => 'nullable|exists:warranties,id',
         ]);
 
-        // Calculate new quantities separately for products and variations.
-        $newQuantitiesByProduct = [];
-        $newQuantitiesByVariation = [];
-        foreach ($this->sale_items as $item) {
-            if (!empty($item['product_variation_id'])) {
-                $id = $item['product_variation_id'];
-                $newQuantitiesByVariation[$id] = ($newQuantitiesByVariation[$id] ?? 0) + (int) $item['quantity'];
-                if (!empty($item['product_id'])) {
-                    $pid = $item['product_id'];
-                    $newQuantitiesByProduct[$pid] = ($newQuantitiesByProduct[$pid] ?? 0) + (int) $item['quantity'];
-                }
-            } elseif (!empty($item['product_id'])) {
-                $id = $item['product_id'];
-                $newQuantitiesByProduct[$id] = ($newQuantitiesByProduct[$id] ?? 0) + (int) $item['quantity'];
-            }
-        }
-
-        foreach ($newQuantitiesByVariation as $vid => $newQty) {
-            $variation = ProductVariation::find($vid);
-            $available = ($variation?->quantity ?? 0) + ($this->original_variation_quantities[$vid] ?? 0);
-            if (!$variation || $newQty > $available) {
-                session()->flash('failed', __('Insufficient stock for variation. Requested: :req, Available: :avail.', ['req' => $newQty, 'avail' => $available]));
-                return;
-            }
-        }
-        foreach ($newQuantitiesByProduct as $pid => $newQty) {
-            $product = Product::find($pid);
-            $available = ($product?->quantity ?? 0) + ($this->original_stock_quantities[$pid] ?? 0);
-            if (!$product || $newQty > $available) {
-                session()->flash('failed', __('Insufficient stock for product. Requested: :req, Available: :avail.', ['req' => $newQty, 'avail' => $available]));
-                return;
-            }
-        }
-
-        // Handle attachment upload
-        $attachmentPath = $this->existing_attachment;
-        if ($this->payment_attachment) {
-            $directory = 'uploads/payments';
-            if (!is_dir(public_path($directory))) {
-                mkdir(public_path($directory), 0755, true);
-            }
-            $ext = $this->payment_attachment->getClientOriginalExtension();
-            $filename = Str::random(40) . '.' . $ext;
-            $attachmentPath = $this->payment_attachment->storeAs($directory, $filename, 'public_direct');
-        }
-
-        // Perform atomic update
-        DB::transaction(function () use ($newQuantitiesByProduct, $newQuantitiesByVariation, $attachmentPath) {
-            // Adjust variation stock first.
-            $allVariationIds = array_unique(array_merge(array_keys($this->original_variation_quantities), array_keys($newQuantitiesByVariation)));
-            foreach ($allVariationIds as $vid) {
-                $diff = ($newQuantitiesByVariation[$vid] ?? 0) - ($this->original_variation_quantities[$vid] ?? 0);
-                if ($diff !== 0) ProductVariation::lockForUpdate()->find($vid)?->decrement('quantity', $diff);
-            }
-
-            // Adjust parent stock for standalone product items.
-            $allProductIds = array_unique(array_merge(
-                array_keys($this->original_stock_quantities),
-                array_keys($newQuantitiesByProduct)
-            ));
-
-            foreach ($allProductIds as $pid) {
-                $originalQty = $this->original_stock_quantities[$pid] ?? 0;
-                $newQty = $newQuantitiesByProduct[$pid] ?? 0;
-                $diff = $newQty - $originalQty;
-
-                if ($diff !== 0) {
-                    $product = Product::lockForUpdate()->find($pid);
-                    if ($product) {
-                        $product->decrement('quantity', $diff);
-                    }
-                }
-            }
-
-            // Remove old sale items and recreate fresh items
-            $this->sale->saleItems()->delete();
-
-            $shop = Shop::first();
-            $deductVatFromProfit = (bool) ($shop?->settings['deduct_vat_from_profit'] ?? false);
-            $profit_total = 0;
-            foreach ($this->sale_items as $item) {
-                $purchase_price = 0;
-
-                if (!empty($item['product_variation_id'])) {
-                    $variation = ProductVariation::find($item['product_variation_id']);
-                    $purchase_price = $variation ? (float) $variation->purchase_price : (float) ($item['purchase_price'] ?? 0);
-                } elseif (!empty($item['product_id'])) {
-                    $product = Product::find($item['product_id']);
-                    $purchase_price = $product ? (float) $product->purchase_price : (float) ($item['purchase_price'] ?? 0);
-                } else {
-                    $purchase_price = max(0, (float) ($item['purchase_price'] ?? 0));
-                }
-
-                $profit_per_unit = $item['price'] - $purchase_price;
-                $itemVat = (!empty($item['is_vatable']) && $this->gst_percent > 0 && $deductVatFromProfit)
-                    ? round((float) $item['total'] * ($this->gst_percent / 100), 2)
-                    : 0;
-                $profit_total_for_item = ($profit_per_unit * $item['quantity']) - $item['discount'] - $itemVat;
-                $profit_total += $profit_total_for_item;
-
-                $catId = !empty($item['category_id'])
-                    ? (int) $item['category_id']
-                    : ($item['product_id'] ? Product::find($item['product_id'])?->category_id : null);
-
-                $this->sale->saleItems()->create([
-                    'product_id' => $item['product_id'] ?? null,
-                    'product_variation_id' => $item['product_variation_id'] ?? null,
-                    'category_id' => $catId,
-                    'item_name' => $item['item_name'] ?? null,
-                    'warranty_id' => empty($item['warranty_id']) ? null : $item['warranty_id'],
-                    'warranty_description' => !empty($item['warranty_description']) ? $item['warranty_description'] : null,
-                    'attributes_and_values' => $item['attributes_and_values'] ?? [],
-                    'quantity' => $item['quantity'],
-                    'purchase_price' => $purchase_price,
-                    'price' => $item['price'],
-                    'discount' => $item['discount'],
-                    'total' => $item['total'],
-                    'profit' => $profit_total_for_item,
-                    'is_vatable' => !empty($item['is_vatable']),
-                    'show_warranty_on_receipt' => !empty($item['show_warranty_on_receipt']),
-                    'show_serial_on_receipt' => !empty($item['show_serial_on_receipt']),
-                ]);
-            }
-
-            // Update customer
-            $customerId = $this->customer_id;
-            if (empty($customerId) && (!empty(trim($this->customer_name ?? '')) || !empty(trim($this->customer_phone_no ?? '')))) {
-                $custName = trim($this->customer_name ?? '');
-                $custPhone = trim($this->customer_phone_no ?? '');
-                $customer = Customer::create([
-                    'name' => $custName ?: ($custPhone ?: 'Customer'),
-                    'phone_no' => $custPhone ?: null,
-                ]);
-                $customerId = $customer->id;
-            } elseif (empty($customerId)) {
-                $customerId = null;
-            }
-
-            // Update sale header
-            $this->sale->update([
-                'total_price' => $this->grand_total,
-                'gst' => $this->gst,
-                'discount' => $this->discount,
-                'profit' => $profit_total,
-                'customer_id' => $customerId,
-                'payment_method' => $this->payment_method,
-                'payment_reference' => !empty(trim($this->payment_reference)) ? trim($this->payment_reference) : null,
-                'payment_attachment' => $attachmentPath,
-                'updated_by' => auth()->id(),
-            ]);
-
-            // Sync payment record
-            $this->sale->payments()->delete();
-            $this->sale->payments()->create([
-                'payment_method' => $this->payment_method,
-                'amount' => (float) $this->grand_total,
-                'reference' => !empty(trim($this->payment_reference)) ? trim($this->payment_reference) : null,
-            ]);
-        });
-
-        AuditLogger::log(
-            'updated_sale',
-            __(':user updated sale :receipt (Total: :total, Payment: :payment)', [
-                'user' => auth()->user()->name,
-                'receipt' => $this->sale->receipt_no,
-                'total' => number_format($this->sale->total_price, 2),
-                'payment' => ucfirst(str_replace('_', ' ', $this->payment_method))
-            ]),
-            $this->sale,
-            ['receipt_no' => $this->sale->receipt_no, 'total_price' => $this->sale->total_price]
+        $newAttachment = $this->payment_attachment?->storeAs(
+            'uploads/payments',
+            Str::random(40) . '.' . $this->payment_attachment->getClientOriginalExtension(),
+            'public_direct'
         );
 
-        session()->flash('success', __('Sale :receipt updated successfully!', ['receipt' => $this->sale->receipt_no]));
-        return redirect()->route('sales.index');
+        try {
+            DB::transaction(function () use ($newAttachment) {
+                $sale = Sale::with(['saleItems', 'payments'])->lockForUpdate()->findOrFail($this->sale_id);
+                $register = $sale->cashRegisterSession()->lockForUpdate()->first();
+                if ($this->saleVersion !== (int) $sale->edit_version) {
+                    throw ValidationException::withMessages(['sale_items' => __('The sale changed since this page opened. Reload before saving.')]);
+                }
+                if ($register?->status === 'closed' || $sale->advance()->exists()) {
+                    throw ValidationException::withMessages(['sale_items' => __('This sale is locked because its register is closed or an advance was applied.')]);
+                }
+
+                $receiptAmounts = SaleReceiptAmounts::forSale($sale);
+                $existingItems = $sale->saleItems->values();
+                $itemsById = $existingItems->keyBy('id');
+                $vatById = $existingItems->mapWithKeys(fn ($item, $index) => [$item->id => $receiptAmounts[$index]['vat']]);
+                $taxRate = $sale->recordedTaxRate();
+                $items = $this->sale_items;
+                $usedItems = [];
+                foreach ($items as &$item) {
+                    unset($item['original_vat'], $item['original_total'], $item['original_taxable'], $item['historical_cost'], $item['existing_item_id']);
+                    $existing = $itemsById->get($item['sale_item_id'] ?? null);
+                    if ($existing && !isset($usedItems[$existing->id])
+                        && (int) $existing->product_id === (int) ($item['product_id'] ?? 0)
+                        && (int) $existing->product_variation_id === (int) ($item['product_variation_id'] ?? 0)) {
+                        $usedItems[$existing->id] = true;
+                        $item['existing_item_id'] = $existing->id;
+                        $item['original_vat'] = Money::cents($vatById[$existing->id]);
+                        $item['original_total'] = Money::cents($existing->total);
+                        $item['original_taxable'] = (bool) $existing->is_vatable;
+                        if ($existing->product_id) {
+                            $item['historical_cost'] = $existing->purchase_price;
+                        }
+                    }
+                }
+                unset($item);
+                $totals = CheckoutAmounts::calculate($items, $taxRate, $sale->usesTaxExclusivePrices());
+                CheckoutAmounts::validateTotals($totals);
+
+                $existingMethods = $sale->payments->pluck('payment_method')->push($sale->payment_method)->filter()->all();
+                $amountDue = Money::cents($totals['grand_total']);
+                if ($this->is_split_payment || $sale->isSplitPayment()) {
+                    try {
+                        $payments = CheckoutAmounts::payments($this->split_payments, $amountDue, $existingMethods);
+                    } catch (ValidationException $exception) {
+                        throw ValidationException::withMessages(['split_payments' => $exception->validator->errors()->first()]);
+                    }
+                } else {
+                    $allowed = PaymentMethod::where('is_active', true)->pluck('code')->merge($existingMethods)->reject(fn ($method) => $method === 'split')->all();
+                    $this->validate([
+                        'payment_method' => ['required', Rule::in($allowed)],
+                        'payment_reference' => $this->payment_method === 'other' ? 'required|string|max:255' : 'nullable|string|max:255',
+                    ]);
+                    $payments = [[
+                        'payment_method' => $this->payment_method,
+                        'amount' => Money::amount($amountDue),
+                        'reference' => trim($this->payment_reference ?? '') ?: null,
+                    ]];
+                }
+
+                $items = SaleInventory::adjust($totals['items'], $existingItems);
+                $sale->saleItems()->whereNotIn('id', array_keys($usedItems))->delete();
+                $deductVat = (bool) (Shop::first()?->settings['deduct_vat_from_profit'] ?? false);
+                $profitTotal = 0;
+                foreach ($items as $item) {
+                    $attributes = SaleItem::checkoutAttributes($item, $deductVat);
+                    $profitTotal += Money::cents($attributes['profit']);
+                    if (isset($item['existing_item_id'])) {
+                        $itemsById->get($item['existing_item_id'])->update($attributes);
+                    } else {
+                        $sale->saleItems()->create($attributes);
+                    }
+                }
+
+                $customerId = $this->customer_id ?: null;
+                $name = trim($this->customer_name ?? '');
+                $phone = trim($this->customer_phone_no ?? '');
+                if (!$customerId && ($name !== '' || $phone !== '') && ($name !== 'Walk In' || $phone !== '')) {
+                    $customerId = Customer::create(['name' => $name ?: $phone, 'phone_no' => $phone ?: null])->id;
+                }
+
+                $sale->update([
+                    'total_price' => $totals['grand_total'],
+                    'gst' => $totals['gst'],
+                    'tax_rate' => $taxRate,
+                    'discount' => $totals['discount'],
+                    'profit' => Money::amount($profitTotal),
+                    'customer_id' => $customerId,
+                    'payment_method' => count($payments) > 1 ? 'split' : ($payments[0]['payment_method'] ?? 'cash'),
+                    'payment_reference' => count($payments) === 1 ? $payments[0]['reference'] : null,
+                    'payment_attachment' => $newAttachment ?? $sale->payment_attachment,
+                    'updated_by' => auth()->id(),
+                    'edit_version' => $sale->edit_version + 1,
+                ]);
+
+                $oldPayments = $sale->payments->map->only(['payment_method', 'amount', 'reference'])->all();
+                if ($oldPayments !== $payments) {
+                    $sale->payments()->delete();
+                    $sale->payments()->createMany($payments);
+                }
+                AuditLogger::log('updated_sale', __('Sale :receipt updated.', ['receipt' => $sale->receipt_no]), $sale, [
+                    'previous_payments' => $oldPayments,
+                    'payments' => $payments,
+                ]);
+            }, 3);
+        } catch (\Throwable $exception) {
+            if ($newAttachment) {
+                Storage::disk('public_direct')->delete($newAttachment);
+            }
+            throw $exception;
+        }
+
+        session()->flash('success', __('Sale updated successfully.'));
+        return redirect()->route('sales.show', $this->sale_id);
     }
 
     public function render()
@@ -707,7 +636,7 @@ class SaleEdit extends Component
             'warranties' => Warranty::all(),
             'categories' => Category::orderBy('name')->get(),
             'shop' => Shop::first(),
-            'paymentMethods' => PaymentMethod::where('is_active', true)->orderBy('sort_order')->get(),
+            'paymentMethods' => PaymentMethod::where('is_active', true)->orWhereIn('code', array_keys($this->split_payments))->orderBy('sort_order')->get(),
         ]);
     }
 }

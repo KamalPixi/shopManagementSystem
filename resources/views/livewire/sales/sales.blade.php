@@ -1,6 +1,12 @@
 <div>
     @include('includes.breadcrumb', ['data' => ['Sales' => route('sales.index')]])
 
+    @if ($methodAmount !== null && $payment_method_filter !== 'split')
+        <div class="alert alert-info py-2">{{ $payment_method_filter === 'advance' ? __('Advances Applied') : __('Received via :method', ['method' => __(ucfirst(str_replace('_', ' ', $payment_method_filter)))]) }}
+            <strong>{{ $shop?->currency['symbol'] ?? '€' }}{{ number_format((float) $methodAmount, 2) }}</strong>
+        </div>
+    @endif
+
     <div wire:loading.flex>
         @include('includes.spinner')
     </div>
@@ -43,6 +49,7 @@
                             <label class="small text-muted mb-1">{{ __('Payment Method') }}</label>
                             <select wire:model.live="payment_method_filter" class="form-select form-select-sm">
                                 <option value="">{{ __('All Methods') }}</option>
+                                <option value="advance">{{ __('Customer Advance') }}</option>
                                 @foreach ($paymentMethods as $method)
                                     <option value="{{ $method->code }}">{{ __($method->name) }}</option>
                                 @endforeach
@@ -387,7 +394,7 @@
                                     <div class="mt-1" style="line-height: 1.1;">
                                         @foreach ($sale->payments as $sp)
                                             <span class="badge bg-secondary-subtle text-secondary border me-1" style="font-size: 0.6rem;">
-                                                {{ $sp->payment_method }}: {{ $currencySymbol }}{{ number_format($sp->amount, 0) }}
+                                                {{ $sp->payment_method }}: {{ $currencySymbol }}{{ number_format($sp->amount, 2) }}
                                             </span>
                                         @endforeach
                                     </div>

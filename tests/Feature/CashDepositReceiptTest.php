@@ -22,6 +22,7 @@ class CashDepositReceiptTest extends TestCase
     use RefreshDatabase;
 
     private User $user;
+    private CashRegisterSession $register;
 
     protected function setUp(): void
     {
@@ -55,6 +56,13 @@ class CashDepositReceiptTest extends TestCase
             'settings' => ['language' => 'en'],
         ]);
 
+        $this->register = CashRegisterSession::create([
+            'user_id' => $this->user->id,
+            'opening_balance' => 200,
+            'status' => 'open',
+            'opened_at' => now(),
+        ]);
+
         PaymentMethod::firstOrCreate(['code' => 'cash'], ['name' => 'Cash', 'is_active' => true]);
         PaymentMethod::firstOrCreate(['code' => 'card'], ['name' => 'Card', 'is_active' => true]);
     }
@@ -70,20 +78,8 @@ class CashDepositReceiptTest extends TestCase
         $response2->assertSee('Deposits / Advances');
     }
 
-    public function test_deposits_do_not_affect_sales_cash_drawer_or_money_movements(): void
+    public function test_cash_advance_posts_to_drawer_without_creating_a_sale(): void
     {
-        // Setup open cash register session
-        $session = CashRegisterSession::create([
-            'user_id' => $this->user->id,
-            'opening_balance' => 200.00,
-            'status' => 'open',
-            'opened_at' => now(),
-        ]);
-
-        $initialSalesCount = Sale::count();
-        $initialMovementsCount = MoneyMovement::count();
-        $initialOpeningBalance = $session->fresh()->opening_balance;
-
         // Create a new deposit receipt for €75 advance on a €200 repair
         Livewire::test(Deposits::class)
             ->set('customer_name', 'Sophie Martin')
@@ -105,13 +101,15 @@ class CashDepositReceiptTest extends TestCase
             'status' => 'pending',
         ]);
 
-        // 2. Strict Financial Isolation Check:
-        // NO new sales created
-        $this->assertSame($initialSalesCount, Sale::count(), 'Sales count must NOT change when a deposit is made.');
-        // NO money movements created
-        $this->assertSame($initialMovementsCount, MoneyMovement::count(), 'Money movements must NOT change when a deposit is made.');
-        // Cash register session opening balance untouched
-        $this->assertEquals($initialOpeningBalance, $session->fresh()->opening_balance, 'Cash drawer opening balance must NOT change.');
+        $this->assertSame(0, Sale::count());
+        $this->assertDatabaseHas('money_movements', [
+            'deposit_id' => Deposit::sole()->id,
+            'cash_register_session_id' => $this->register->id,
+            'type' => 'in',
+            'payment_method' => 'cash',
+            'amount' => 75,
+        ]);
+        $this->assertEquals(275, $this->register->calculateExpectedCash());
     }
 
     public function test_deposit_calculation_reference_generation_and_completion(): void
@@ -135,10 +133,26 @@ class CashDepositReceiptTest extends TestCase
         $this->assertEquals(60.00, (float) $deposit->remaining_balance);
         $this->assertSame('pending', $deposit->status);
 
-        // Mark as completed when customer picks up
         Livewire::test(Deposits::class)
-            ->call('markCompleted', $deposit->id)
+            ->call('openCollection', $deposit->id)
+            ->set('collectionAmount', '61.00')
+            ->call('collectPayment')
+            ->assertHasErrors('collectionAmount')
+            ->set('collectionAmount', '20.00')
+            ->set('collectionMethod', 'bank_transfer')
+            ->call('collectPayment')
             ->assertHasNoErrors();
+
+        $this->assertSame('40.00', $deposit->fresh()->remaining_balance);
+        $this->assertSame('pending', $deposit->fresh()->status);
+
+        Livewire::test(Deposits::class)
+            ->call('openCollection', $deposit->id)
+            ->call('collectPayment')
+            ->assertHasNoErrors();
+
+        $this->assertSame(3, MoneyMovement::count());
+        $this->assertEquals(240, $this->register->calculateExpectedCash());
 
         $this->assertSame('completed', $deposit->fresh()->status);
         $this->assertEquals(0.00, (float) $deposit->fresh()->remaining_balance);

@@ -25,6 +25,7 @@ class Deposit extends Model
         'status',
         'created_by',
         'updated_by',
+        'applied_sale_id',
     ];
 
     protected $casts = [
@@ -32,6 +33,23 @@ class Deposit extends Model
         'deposit_amount' => 'decimal:2',
         'remaining_balance' => 'decimal:2',
     ];
+
+    public function movements()
+    {
+        return $this->hasMany(MoneyMovement::class);
+    }
+
+    public function appliedSale()
+    {
+        return $this->belongsTo(Sale::class, 'applied_sale_id');
+    }
+
+    public function receivedCents(): int
+    {
+        return \App\Services\Money::cents($this->deposit_amount)
+            + $this->movements->where('deposit_payment_type', 'installment')
+                ->sum(fn ($entry) => \App\Services\Money::cents($entry->amount));
+    }
 
     public function customer()
     {

@@ -441,16 +441,13 @@
 <body>
 
     @php
-        $gstPercent = (float) ($shop?->gst_percent ?? 0);
+        $gstPercent = $sale->recordedTaxRate();
+        $receiptRows = \App\Services\SaleReceiptAmounts::forSale($sale);
 
         $totalTtc = (float) ($sale->total_price ?? 0);
         $totalGst = (float) ($sale->gst ?? 0);
         $discount = (float) ($sale->discount ?? 0);
-        $itemsTotal = $sale->saleItems->sum(fn ($item) => (float) $item->total);
-        $usesInclusivePrices = $totalGst > 0 && abs($totalTtc - $itemsTotal) < 0.02;
-        $taxableItemsTotal = $sale->saleItems->filter(fn ($item) => (bool) $item->is_vatable)->sum(fn ($item) => (float) $item->total);
-        // Use the recorded tax share so existing receipts retain their saved calculation.
-        $recordedTaxShare = $usesInclusivePrices && $taxableItemsTotal > 0 ? $totalGst / $taxableItemsTotal : 0;
+        $usesInclusivePrices = $totalGst > 0 && !$sale->usesTaxExclusivePrices();
         $subtotalReceipt = $sale->saleItems->sum(fn ($item) => (float) $item->price * (int) $item->quantity) - ($usesInclusivePrices ? $totalGst : 0);
         $hasVatItems = $sale->saleItems->contains(fn ($item) => (bool) $item->is_vatable && $gstPercent > 0);
         $hasNonVatItems = $sale->saleItems->contains(fn ($item) => !(bool) $item->is_vatable);
@@ -561,14 +558,9 @@
                 @php
                     $isVat = $item->is_vatable;
                     $itemVatRate = $isVat ? $gstPercent : 0;
-                    $unitGross = (float) $item->price;
-                    $unitHt = $usesInclusivePrices && $itemVatRate > 0
-                        ? $unitGross * (1 - $recordedTaxShare)
-                        : $unitGross;
-                    $unitTtc = $usesInclusivePrices ? $unitGross : $unitHt * (1 + $itemVatRate / 100);
-                    $totalLineTtc = $usesInclusivePrices
-                        ? (float) $item->total
-                        : (float) $item->total * (1 + $itemVatRate / 100);
+                    $unitHt = $receiptRows[$index]['unit_net'];
+                    $unitTtc = (float) $item->price * ($usesInclusivePrices ? 1 : 1 + $itemVatRate / 100);
+                    $totalLineTtc = $receiptRows[$index]['total'];
                     $warrantyText = $item->warranty_description ?: ($item->warranty?->description ?: $item->warranty?->name);
                     $sn = $item->productVariation?->serial_no ?: $item->product?->serial_no;
                 @endphp
@@ -663,6 +655,12 @@
                             {{ __('Other') }} : <span class="payment-other-line"></span>
                         @endif
                     </div>
+                    @foreach ($sale->payments->whereNotIn('payment_method', ['cash', 'card', 'bank_transfer', 'other']) as $payment)
+                        <div class="payment-option">
+                            {{ $payment->method_label }}
+                            <strong>({{ $currencySymbol }} {{ number_format($payment->amount, 2) }})</strong>
+                        </div>
+                    @endforeach
                     @if ($isSplit)
                         @foreach ($sale->payments as $sp)
                             @if ($sp->reference)

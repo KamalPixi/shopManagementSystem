@@ -10,6 +10,7 @@ class Sale extends Model
     protected $casts = [
         'total_price' => 'decimal:2',
         'gst' => 'decimal:2',
+        'tax_rate' => 'decimal:4',
         'discount' => 'decimal:2',
         'profit' => 'decimal:2',
     ];
@@ -51,6 +52,39 @@ class Sale extends Model
         return $this->hasMany(SalePayment::class);
     }
 
+    public function advance()
+    {
+        return $this->hasOne(Deposit::class, 'applied_sale_id');
+    }
+
+    public function paymentAmounts(): array
+    {
+        if ($this->payments->isEmpty()) {
+            return [strtolower($this->payment_method ?: 'cash') => \App\Services\Money::cents($this->total_price)];
+        }
+
+        return $this->payments->groupBy(fn ($payment) => strtolower($payment->payment_method ?: 'cash'))
+            ->map(fn ($payments) => $payments->sum(fn ($payment) => \App\Services\Money::cents($payment->amount)))
+            ->all();
+    }
+
+    public function recordedTaxRate(): float
+    {
+        if ($this->tax_rate !== null) {
+            return (float) $this->tax_rate;
+        }
+
+        $taxableTotal = (float) $this->saleItems->where('is_vatable', true)->sum('total');
+        return $taxableTotal > 0 ? round(100 * (float) $this->gst / $taxableTotal, 4) : 0;
+    }
+
+    public function usesTaxExclusivePrices(): bool
+    {
+        $tax = \App\Services\Money::cents($this->gst);
+        $itemTotal = $this->saleItems->sum(fn ($item) => \App\Services\Money::cents($item->total));
+        return $tax !== 0 && \App\Services\Money::cents($this->total_price) === $itemTotal + $tax;
+    }
+
     public function isSplitPayment(): bool
     {
         if (strtolower($this->payment_method ?? '') === 'split') {
@@ -81,6 +115,7 @@ class Sale extends Model
             'card' => __('Card'),
             'bank_transfer' => __('Bank transfer'),
             'other' => __('Other'),
+            'advance' => __('Customer Advance'),
             default => ucfirst(str_replace('_', ' ', $this->payment_method)),
         };
     }
@@ -97,6 +132,7 @@ class Sale extends Model
 
         $totalProfit = 0.0;
         foreach ($this->saleItems as $item) {
+            $item->setRelation('sale', $this);
             $totalProfit += $item->getCalculatedProfit($deductVat, $gstPercent);
         }
 

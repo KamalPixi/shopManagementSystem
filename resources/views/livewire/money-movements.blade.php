@@ -392,7 +392,8 @@
                                                 <button type="button" wire:click="addUnassignedToDrawer({{ $m->id }})" wire:confirm="{{ __('Add this movement to the current drawer? Check that it is not already included in the opening balance.') }}" class="btn btn-xs btn-outline-primary py-0 px-1 mb-1" style="font-size: 0.68rem;">{{ __('Add to drawer') }}</button>
                                             @endif
                                         @endif
-                                        @if (auth()->user()->hasRole('admin'))
+                                        @if ((auth()->user()->hasRole('admin') || auth()->user()->hasPermissionTo('money-movements:delete'))
+                                            && !$m->deposit_id && !$m->product_purchase_id && $m->cashRegisterSession?->status !== 'closed')
                                             <button wire:click="deleteMovement({{ $m->id }})" wire:confirm="{{ __('Delete this record?') }}" class="btn btn-xs btn-outline-danger px-1 py-0" title="{{ __('Delete') }}">
                                                 <i class="fa-solid fa-trash fa-xs"></i>
                                             </button>

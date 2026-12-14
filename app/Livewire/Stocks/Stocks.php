@@ -178,6 +178,11 @@ class Stocks extends Component
                 return;
             }
 
+            if ($p->productPurchases()->whereHas('movements')->exists()) {
+                session()->flash('failed', __('This product has recorded supplier payments. Mark it inactive instead.'));
+                return;
+            }
+
             $name = $p->name;
             $sku = $p->sku;
             $p->delete();

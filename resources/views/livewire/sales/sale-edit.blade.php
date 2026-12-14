@@ -382,6 +382,22 @@
                             <i class="fa-solid fa-credit-card me-2 text-primary"></i> {{ __('Payment Information') }}
                         </h6>
 
+                        <div class="form-check mb-2">
+                            <input id="edit-split" wire:model.live="is_split_payment" class="form-check-input" type="checkbox" @disabled($sale->isSplitPayment())>
+                            <label for="edit-split" class="form-check-label">{{ __('Split Payment') }}</label>
+                        </div>
+                        @if ($is_split_payment)
+                            <div class="mb-3">
+                                @foreach ($paymentMethods as $method)
+                                    <label for="split-{{ $method->code }}" class="small">{{ __($method->name) }}</label>
+                                    <div class="input-group input-group-sm mb-1">
+                                        <input id="split-{{ $method->code }}" wire:model.live="split_payments.{{ $method->code }}.amount" min="0" step="0.01" type="number" class="form-control">
+                                        <button type="button" wire:click="fillPaymentRemainder('{{ $method->code }}')" class="btn btn-outline-secondary">{{ __('Fill Remaining') }}</button>
+                                    </div>
+                                    <input wire:model="split_payments.{{ $method->code }}.reference" aria-label="{{ __('Payment Reference') }} {{ $method->name }}" placeholder="{{ __('Payment Reference') }}" class="form-control form-control-sm mb-2">
+                                @endforeach
+                            </div>
+                        @else
                         <div class="mb-3">
                             <label class="small fw-bold mb-1">{{ __('Payment Method') }} <span class="text-danger">*</span></label>
                             <div class="btn-group w-100" role="group">
@@ -396,6 +412,14 @@
                             <label class="small fw-bold mb-1">{{ __('Payment Reference') }} <small class="text-muted fw-normal">({{ __('Optional') }})</small></label>
                             <input wire:model="payment_reference" type="text" class="form-control form-control-sm" placeholder="{{ __('e.g. Card TXN / Bank Reference') }}">
                         </div>
+
+                        @endif
+                        @error('split_payments') <p class="text-danger small">{{ $message }}</p> @enderror
+                        @error('payment_method') <p class="text-danger small">{{ $message }}</p> @enderror
+                        @error('sale_items') <p class="text-danger small">{{ $message }}</p> @enderror
+                        @foreach ($errors->get('sale_items.*') as $messages)
+                            @foreach ($messages as $message) <div class="text-danger small">{{ $message }}</div> @endforeach
+                        @endforeach
 
                         <div class="mb-3">
                             <label class="small fw-bold mb-1">{{ __('Payment Attachment') }}</label>

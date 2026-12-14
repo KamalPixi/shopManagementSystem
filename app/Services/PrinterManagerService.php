@@ -348,11 +348,10 @@ class PrinterManagerService
                 // Epson-compatible printers use table 19 for CP858 (Western Europe + euro).
                 $printer->selectCharacterTable(19);
             }
-            $gstPercent = (float) ($shop?->gst_percent ?? 0);
+            $gstPercent = $sale->recordedTaxRate();
             $hasVatItems = $sale->saleItems->contains(fn ($item) => (bool) $item->is_vatable && $gstPercent > 0);
             $hasNonVatItems = $sale->saleItems->contains(fn ($item) => !(bool) $item->is_vatable);
-            $itemsTotal = $sale->saleItems->sum(fn ($item) => (float) $item->total);
-            $usesInclusivePrices = (float) $sale->gst > 0 && abs((float) $sale->total_price - $itemsTotal) < 0.02;
+            $usesInclusivePrices = (float) $sale->gst > 0 && !$sale->usesTaxExclusivePrices();
             $currencyCode = $shop?->currency['code'] ?? 'EUR';
             $shopTimezone = $shop?->timezone ?? 'Europe/Paris';
 
@@ -415,6 +414,7 @@ class PrinterManagerService
                     'bank_transfer' => $translate('Bank transfer'),
                     'mobile_payment' => $translate('Mobile payment'),
                     'other' => $translate('Other'),
+                    'advance' => $translate('Customer Advance'),
                     default => ucfirst(str_replace('_', ' ', $sale->payment_method)),
                 };
                 $write($translate('Thermal Payment Method') . ' : ' . $paymentMethod . "\n");

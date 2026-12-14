@@ -1,6 +1,10 @@
 <div>
     @include('includes.breadcrumb', ['data' => ['Stock' => route('stocks.index'), 'AddStock' => '']])
 
+    @error('identifier') <div class="alert alert-danger">{{ $message }}</div> @enderror
+    @foreach ($errors->get('variations.*') as $messages)
+        @foreach ($messages as $message) <div class="alert alert-danger">{{ $message }}</div> @endforeach
+    @endforeach
     <div wire:loading.flex wire:target="create">
         @include('includes.spinner')
     </div>
@@ -167,6 +171,13 @@
                         @endforeach
                     </div>
                     <div class="row">
+                        <div class="col-12 col-md-3">
+                            <div class="mb-3">
+                                <label for="purchase-paid">{{ __('Amount Paid') }}</label>
+                                <input id="purchase-paid" wire:model="paid_amount" type="number" step="0.01" min="0" class="form-control form-control-sm">
+                                @error('paid_amount') <span class="text-danger small">{{ $message }}</span> @enderror
+                            </div>
+                        </div>
                         <div class="col-12 col-md-3">
                             <div class="mb-4">
                                 <label>{{ __('Payment Method') }}</label>

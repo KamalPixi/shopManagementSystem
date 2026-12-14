@@ -1,6 +1,8 @@
 <div>
     @include('includes.breadcrumb', ['data' => ['Stock' => route('stocks.index'), 'EditProduct' => '']])
 
+    @error('quantity') <div class="alert alert-danger">{{ $message }}</div> @enderror
+    @error('variations') <div class="alert alert-danger">{{ $message }}</div> @enderror
     <div wire:loading.flex wire:target="update">
         @include('includes.spinner')
     </div>
@@ -283,12 +285,6 @@
                     <div class="row">
                         <div class="col-12 col-md-4">
                             <div class="mb-3">
-                                <label>{{ __('Purchase Date') }}</label>
-                                <input wire:model="purchase_date" type="date" class="form-control form-control-sm">
-                            </div>
-                        </div>
-                        <div class="col-12 col-md-4">
-                            <div class="mb-3">
                                 <label>{{ __('Supplier') }}</label>
                                 <select wire:model="supplier_id" class="form-select">
                                     <option value="">{{ __('Select Supplier') }}</option>
@@ -305,17 +301,6 @@
                                     <option value="">{{ __('Select Warranty') }}</option>
                                     @foreach ($warranties as $warranty)
                                         <option value="{{ $warranty->id }}">{{ $warranty->name }}</option>
-                                    @endforeach
-                                </select>
-                            </div>
-                        </div>
-                        <div class="col-12 col-md-4">
-                            <div class="mb-3">
-                                <label>{{ __('Payment Method') }}</label>
-                                <select wire:model="payment_method_id" class="form-select">
-                                    <option value="">{{ __('Select Payment Method') }}</option>
-                                    @foreach ($paymentMethods as $method)
-                                        <option value="{{ $method->id }}">{{ $method->name }}</option>
                                     @endforeach
                                 </select>
                             </div>

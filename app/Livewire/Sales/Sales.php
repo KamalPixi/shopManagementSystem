@@ -13,6 +13,8 @@ use App\Models\User;
 use App\Services\SaleService;
 use App\Services\PrintService;
 use App\Services\AuditLogger;
+use App\Services\Money;
+use App\Services\SaleInventory;
 
 class Sales extends Component
 {
@@ -72,6 +74,8 @@ class Sales extends Component
         $categoryBreakdown = $this->getCategoryBreakdown();
 
         $data = [
+            'methodAmount' => $this->methodAmount($sales),
+            'methodFilter' => $this->payment_method_filter,
             'sales' => $sales,
             'shop' => $shop,
             'deduct_vat_from_profit' => $deductVat,
@@ -161,11 +165,14 @@ class Sales extends Component
         }
 
         // Filter by Payment Method (matches single method or split payments containing this method)
-        if (!empty($this->payment_method_filter)) {
+        if ($this->payment_method_filter === 'split') {
+            $query->where('payment_method', 'split');
+        } elseif (!empty($this->payment_method_filter)) {
             $method = $this->payment_method_filter;
             $query->where(function ($q) use ($method) {
-                $q->where('payment_method', $method)
-                  ->orWhereHas('payments', fn ($pq) => $pq->where('payment_method', $method));
+                $q->where(function ($legacy) use ($method) {
+                    $legacy->whereDoesntHave('payments')->where('payment_method', $method);
+                })->orWhereHas('payments', fn ($pq) => $pq->where('payment_method', $method));
             });
         }
 
@@ -252,7 +259,7 @@ class Sales extends Component
 
         if ($baseSaleIds->isNotEmpty()) {
             $saleItems = SaleItem::whereIn('sale_id', $baseSaleIds)
-                ->with(['product'])
+                ->with(['product', 'sale.saleItems'])
                 ->get();
 
             foreach ($saleItems as $item) {
@@ -331,26 +338,18 @@ class Sales extends Component
             return view('includes.unauthorized');
         }
 
-        \Illuminate\Support\Facades\DB::transaction(function () use ($id) {
-            $sale = Sale::with('saleItems')->findOrFail($id);
+        $deleted = \Illuminate\Support\Facades\DB::transaction(function () use ($id) {
+            $sale = Sale::with('saleItems')->lockForUpdate()->findOrFail($id);
             $receiptNo = $sale->receipt_no;
             $totalAmount = $sale->total_price;
 
-            // Restore product and variation stock
-            foreach ($sale->saleItems as $item) {
-                if (!empty($item->product_variation_id)) {
-                    $variation = \App\Models\ProductVariation::find($item->product_variation_id);
-                    if ($variation) {
-                        $variation->increment('quantity', (int) $item->quantity);
-                    }
-                }
-                if (!empty($item->product_id)) {
-                    $product = \App\Models\Product::find($item->product_id);
-                    if ($product) {
-                        $product->increment('quantity', (int) $item->quantity);
-                    }
-                }
+            $register = $sale->cashRegisterSession()->lockForUpdate()->first();
+            if ($register?->status === 'closed' || $sale->advance()->exists()) {
+                session()->flash('failed', __('This sale is locked because its register is closed or an advance was applied.'));
+                return false;
             }
+
+            SaleInventory::adjust([], $sale->saleItems);
 
             $sale->saleItems()->delete();
             $sale->delete();
@@ -365,9 +364,25 @@ class Sales extends Component
                 null,
                 ['receipt_no' => $receiptNo, 'total_price' => $totalAmount]
             );
-        });
+            return true;
+        }, 3);
 
-        session()->flash('success', __('Sale has been deleted and product quantities have been returned to stock.'));
+        if ($deleted) {
+            session()->flash('success', __('Sale has been deleted and product quantities have been returned to stock.'));
+        }
+    }
+
+    private function methodAmount(iterable $sales): ?string
+    {
+        if ($this->payment_method_filter === '') {
+            return null;
+        }
+
+        $method = $this->payment_method_filter;
+        return Money::amount(collect($sales)->sum(function ($sale) use ($method) {
+            $amounts = $sale->paymentAmounts();
+            return $method === 'split' ? array_sum($amounts) : ($amounts[$method] ?? 0);
+        }));
     }
 
     public function render()
@@ -381,6 +396,7 @@ class Sales extends Component
 
         return view('livewire.sales.sales', [
             'sales' => $query->paginate(50),
+            'methodAmount' => $this->payment_method_filter ? $this->methodAmount((clone $query)->withOnly('payments')->get(['id', 'total_price', 'payment_method'])) : null,
             'users' => User::all(),
             'categories' => Category::orderBy('name')->get(),
             'categoryBreakdown' => $categoryBreakdown,

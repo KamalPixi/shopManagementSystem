@@ -10,7 +10,7 @@
         $cashSales = $breakdown['cash'];
         $cashIn = $methodMovements['cash']['in'];
         $cashOut = $methodMovements['cash']['out'];
-        $expected = (float) $session->opening_balance + $cashSales + $cashIn - $cashOut;
+        $expected = $session->expectedCashFrom($breakdown, $methodMovements);
     @endphp
     <div class="d-flex justify-content-between align-items-center mb-4">
         <h1 class="h4 fw-bold mb-0">{{ __('Cash Register Session Details') }} #{{ $session->id }}</h1>
@@ -29,6 +29,9 @@
         <div class="card-header bg-white fw-bold d-flex justify-content-between align-items-center py-2">
             <span><i class="fa-solid fa-credit-card me-1 text-primary"></i> {{ __('Payment Methods & Shift Totals') }}</span>
             <span class="small text-muted">{{ __('Total Shift Sales') }}: <strong class="text-dark">{{ $currency }}{{ number_format($breakdown['total_sales'], 2) }}</strong></span>
+            @if ($breakdown['advance'] > 0)
+                <span class="small text-muted">{{ __('Advances Applied') }} <strong>{{ $currency }}{{ number_format($breakdown['advance'], 2) }}</strong></span>
+            @endif
         </div>
         <div class="card-body p-3">
             <div class="row g-2">
@@ -50,7 +53,7 @@
                         <small class="text-muted fw-semibold d-block" style="font-size: 0.72rem;">
                             <i class="fa-solid fa-credit-card text-info me-1"></i> {{ __('Card Terminal Total') }}
                         </small>
-                        <span class="fs-6 fw-bold text-info">{{ $currency }}{{ number_format($breakdown['card'], 2) }}</span>
+                        <span class="fs-6 fw-bold text-info">{{ $currency }}{{ number_format($breakdown['card'] + $methodMovements['card']['net'], 2) }}</span>
                         @if ($methodMovements['card']['in'] > 0 || $methodMovements['card']['out'] > 0)
                             <div class="small text-muted mt-1" style="font-size: 0.68rem;">
                                 {{ __('Movements') }}: <span class="text-success">+{{ $currency }}{{ number_format($methodMovements['card']['in'], 2) }}</span> / <span class="text-danger">-{{ $currency }}{{ number_format($methodMovements['card']['out'], 2) }}</span>
@@ -63,7 +66,7 @@
                         <small class="text-muted fw-semibold d-block" style="font-size: 0.72rem;">
                             <i class="fa-solid fa-building-columns text-primary me-1"></i> {{ __('Bank Transfer Total') }}
                         </small>
-                        <span class="fs-6 fw-bold text-primary">{{ $currency }}{{ number_format($breakdown['bank_transfer'], 2) }}</span>
+                        <span class="fs-6 fw-bold text-primary">{{ $currency }}{{ number_format($breakdown['bank_transfer'] + $methodMovements['bank_transfer']['net'], 2) }}</span>
                         @if ($methodMovements['bank_transfer']['in'] > 0 || $methodMovements['bank_transfer']['out'] > 0)
                             <div class="small text-muted mt-1" style="font-size: 0.68rem;">
                                 {{ __('Movements') }}: <span class="text-success">+{{ $currency }}{{ number_format($methodMovements['bank_transfer']['in'], 2) }}</span> / <span class="text-danger">-{{ $currency }}{{ number_format($methodMovements['bank_transfer']['out'], 2) }}</span>
@@ -76,7 +79,7 @@
                         <small class="text-muted fw-semibold d-block" style="font-size: 0.72rem;">
                             <i class="fa-solid fa-ellipsis text-secondary me-1"></i> {{ __('Other Payments') }}
                         </small>
-                        <span class="fs-6 fw-bold text-secondary">{{ $currency }}{{ number_format($breakdown['other'], 2) }}</span>
+                        <span class="fs-6 fw-bold text-secondary">{{ $currency }}{{ number_format($breakdown['other'] + $methodMovements['other']['net'], 2) }}</span>
                         @if ($methodMovements['other']['in'] > 0 || $methodMovements['other']['out'] > 0)
                             <div class="small text-muted mt-1" style="font-size: 0.68rem;">
                                 {{ __('Movements') }}: <span class="text-success">+{{ $currency }}{{ number_format($methodMovements['other']['in'], 2) }}</span> / <span class="text-danger">-{{ $currency }}{{ number_format($methodMovements['other']['out'], 2) }}</span>

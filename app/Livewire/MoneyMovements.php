@@ -11,6 +11,10 @@ use App\Models\CashRegisterSession;
 use App\Models\Shop;
 use App\Models\User;
 use App\Services\AuditLogger;
+use App\Services\Money;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Validation\ValidationException;
 use Illuminate\Support\Str;
 
 class MoneyMovements extends Component
@@ -47,7 +51,7 @@ class MoneyMovements extends Component
             return [
                 'type' => 'required|in:in,out',
                 'payment_method' => 'required|in:cash,card,bank_transfer,other',
-                'amount' => 'required|numeric|min:0.01',
+                'amount' => 'required|numeric|decimal:0,2|min:0.01|max:99999999.99',
                 'money_category_id' => 'required|exists:money_categories,id',
                 'reason' => 'required|string|max:1000',
                 'attachment' => 'nullable|file|mimes:jpg,jpeg,png,pdf|max:2048',
@@ -57,7 +61,7 @@ class MoneyMovements extends Component
             return [
                 'type' => 'required|in:in,out',
                 'payment_method' => 'required|in:cash,card,bank_transfer,other',
-                'amount' => 'required|numeric|min:0.01',
+                'amount' => 'required|numeric|decimal:0,2|min:0.01|max:99999999.99',
                 'money_category_id' => 'nullable|exists:money_categories,id',
                 'reason' => 'required|string|max:1000',
                 'attachment' => 'nullable|file|mimes:jpg,jpeg,png,pdf|max:2048',
@@ -84,7 +88,7 @@ class MoneyMovements extends Component
             return;
         }
 
-        $currentSession = CashRegisterSession::currentOpenSession();
+        $currentSession = CashRegisterSession::todayOpenSession();
         if (!$currentSession) {
             session()->flash('failed', __('Open the cash register before recording a cash movement.'));
             return;
@@ -103,16 +107,28 @@ class MoneyMovements extends Component
             $attachmentPath = $this->attachment->storeAs($directory, $filename, 'public_direct');
         }
 
-        $movement = MoneyMovement::create([
-            'cash_register_session_id' => $currentSession->id,
-            'type' => $this->type,
-            'payment_method' => $this->payment_method ?: 'cash',
-            'amount' => $this->amount,
-            'money_category_id' => !empty($this->money_category_id) ? $this->money_category_id : null,
-            'reason' => trim($this->reason),
-            'user_id' => auth()->id(),
-            'attachment' => $attachmentPath,
-        ]);
+        try {
+            $movement = DB::transaction(function () use ($currentSession, $attachmentPath) {
+                $register = CashRegisterSession::whereKey($currentSession->id)->lockForUpdate()->first();
+                if (!$register || $register->status !== 'open' || !$register->opened_at->isToday()) {
+                    throw ValidationException::withMessages(['amount' => __('Open today’s cash register before recording a payment.')]);
+                }
+                return $register->moneyMovements()->create([
+                    'type' => $this->type,
+                    'payment_method' => $this->payment_method,
+                    'amount' => Money::amount(Money::cents($this->amount)),
+                    'money_category_id' => $this->money_category_id ?: null,
+                    'reason' => trim($this->reason),
+                    'user_id' => auth()->id(),
+                    'attachment' => $attachmentPath,
+                ]);
+            }, 3);
+        } catch (\Throwable $exception) {
+            if ($attachmentPath) {
+                Storage::disk('public_direct')->delete($attachmentPath);
+            }
+            throw $exception;
+        }
 
         $catName = $movement->category?->name ?? 'General';
         $methodLabel = match($this->payment_method) {
@@ -157,18 +173,23 @@ class MoneyMovements extends Component
             return;
         }
 
-        $currentSession = CashRegisterSession::currentOpenSession();
+        $currentSession = CashRegisterSession::todayOpenSession();
         if (!$currentSession) {
             session()->flash('failed', __('Open the cash register before recording a cash movement.'));
             return;
         }
 
-        $movement = MoneyMovement::whereNull('cash_register_session_id')->findOrFail($id);
-        $movement->update(['cash_register_session_id' => $currentSession->id]);
-
-        AuditLogger::log('money_movement_assigned_to_register', __('Cash movement assigned to the current register.'), $movement, [
-            'cash_register_session_id' => $currentSession->id,
-        ]);
+        DB::transaction(function () use ($currentSession, $id) {
+            $register = CashRegisterSession::whereKey($currentSession->id)->lockForUpdate()->first();
+            if (!$register || $register->status !== 'open' || !$register->opened_at->isToday()) {
+                throw ValidationException::withMessages(['movement' => __('Open today’s cash register before recording a payment.')]);
+            }
+            $movement = MoneyMovement::whereNull('cash_register_session_id')->lockForUpdate()->findOrFail($id);
+            $movement->update(['cash_register_session_id' => $register->id]);
+            AuditLogger::log('money_movement_assigned_to_register', __('Cash movement assigned to the current register.'), $movement, [
+                'cash_register_session_id' => $register->id,
+            ]);
+        }, 3);
 
         session()->flash('success', __('Cash movement added to the current drawer.'));
     }
@@ -274,21 +295,25 @@ class MoneyMovements extends Component
             return;
         }
 
-        $movement = MoneyMovement::findOrFail($id);
-        $amount = $movement->amount;
-        $type = $movement->type;
-        $movement->delete();
+        $deleted = DB::transaction(function () use ($id) {
+            $movement = MoneyMovement::lockForUpdate()->findOrFail($id);
+            $register = $movement->cashRegisterSession()->lockForUpdate()->first();
+            if ($register?->status === 'closed' || $movement->deposit_id || $movement->product_purchase_id) {
+                return false;
+            }
+            $movement->delete();
+            AuditLogger::log('deleted_money_movement', __('Deleted money entry of :amount (:type).', [
+                'amount' => $movement->amount,
+                'type' => $movement->type,
+            ]), null, ['movement_id' => $movement->id]);
+            return true;
+        }, 3);
 
-        AuditLogger::log(
-            'deleted_money_movement',
-            __(':user deleted money entry of :amount (:type)', [
-                'user' => auth()->user()->name,
-                'amount' => number_format($amount, 2),
-                'type' => $type
-            ])
-        );
-
-        session()->flash('success', __('Entry deleted.'));
+        if ($deleted) {
+            session()->flash('success', __('Entry deleted.'));
+        } else {
+            session()->flash('failed', __('This payment is linked to a financial record or a closed register.'));
+        }
     }
 
     protected function buildMovementsQuery()
@@ -407,7 +432,7 @@ class MoneyMovements extends Component
 
     public function render()
     {
-        $currentSession = CashRegisterSession::currentOpenSession();
+        $currentSession = CashRegisterSession::todayOpenSession();
         $query = $this->buildMovementsQuery();
 
         // Totals for filtered period

@@ -2,6 +2,35 @@
     @include('includes.breadcrumb', ['data' => ['Stock' => route('stocks.index'), 'View' => '']])
 
     {{-- Product Header Card --}}
+    @if ($purchaseId)
+        <div class="modal d-block" role="dialog" aria-modal="true" aria-labelledby="supplier-payment-title" style="background:rgba(0,0,0,.4)">
+            <div class="modal-dialog modal-dialog-centered">
+                <form wire:submit="paySupplier" class="modal-content">
+                    <div class="modal-header"><h5 class="modal-title" id="supplier-payment-title">{{ __('Record Supplier Payment') }}</h5></div>
+                    <div class="modal-body">
+                        <label for="supplier-amount">{{ __('Amount Paid') }}</label>
+                        <input id="supplier-amount" wire:model="paid_amount" type="number" min="0.01" step="0.01" class="form-control mb-2" required>
+                        @error('paid_amount') <p class="text-danger">{{ $message }}</p> @enderror
+                        <label for="supplier-method">{{ __('Payment Method') }}</label>
+                        <select id="supplier-method" wire:model="payment_method_id" class="form-select mb-2" required>
+                            <option value="">{{ __('Select Payment Method') }}</option>
+                            @foreach ($paymentMethods as $method)
+                                <option value="{{ $method->id }}">{{ __($method->name) }}</option>
+                            @endforeach
+                        </select>
+                        @error('payment_method_id') <p class="text-danger">{{ $message }}</p> @enderror
+                        <label for="supplier-reference">{{ __('Payment Reference') }}</label>
+                        <input id="supplier-reference" wire:model="payment_reference" maxlength="255" class="form-control">
+                    </div>
+                    <div class="modal-footer">
+                        <button type="button" wire:click="closeSupplierPayment" class="btn btn-outline-secondary">{{ __('Cancel') }}</button>
+                        <button type="submit" wire:loading.attr="disabled" class="btn btn-primary">{{ __('Record Payment') }}</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    @endif
+
     <div class="card border-0 shadow mb-4">
         <div class="card-body p-4">
             <div class="d-flex flex-wrap justify-content-between align-items-center gap-3">
@@ -267,6 +296,9 @@
                             <th class="border-0 text-center">{{ __('Qty Purchased') }}</th>
                             <th class="border-0 text-center">{{ __('Supplier') }}</th>
                             <th class="border-0 text-center">{{ __('Payment Method') }}</th>
+                            <th class="border-0 text-end">{{ __('Purchase Total') }}</th>
+                            <th class="border-0 text-end">{{ __('Paid') }}</th>
+                            <th class="border-0 text-end">{{ __('Balance') }}</th>
                             <th class="border-0 text-center rounded-end pe-3">{{ __('Added By') }}</th>
                         </tr>
                     </thead>
@@ -288,18 +320,36 @@
                                     <span class="text-muted">-</span>
                                 @endif
                             </td>
-                            <td class="text-end font-monospace text-muted">€{{ number_format((float) $p->purchase_price, 2) }}</td>
+                            <td class="text-end font-monospace text-muted">
+                                @if ($p->items->count() > 1)
+                                    @foreach ($p->items as $line)
+                                        <div>{{ $line->description }} · {{ $line->quantity }} × {{ $currencySymbol ?? '€' }}{{ $line->purchase_price }}</div>
+                                    @endforeach
+                                @else
+                                    {{ $currencySymbol ?? '€' }}{{ number_format((float) $p->purchase_price, 2) }}
+                                @endif
+                            </td>
                             <td class="text-end font-monospace fw-bold text-dark">€{{ number_format((float) $p->sale_price, 2) }}</td>
                             <td class="text-center">
                                 <span class="badge bg-light text-dark border fw-bold" style="color: #1f2937 !important;">{{ $p->quantity }}</span>
                             </td>
                             <td class="text-center text-muted">{{ $p->supplier?->name ?? '-' }}</td>
                             <td class="text-center text-muted">{{ $p->paymentMethod?->name ?? '-' }}</td>
+                            <td class="text-end">{{ $currencySymbol ?? '€' }}{{ number_format($p->totalCents() / 100, 2) }}</td>
+                            <td class="text-end">{{ $currencySymbol ?? '€' }}{{ number_format((float) $p->paid_amount, 2) }}</td>
+                            <td class="text-end">
+                                {{ $currencySymbol ?? '€' }}{{ number_format($p->balanceCents() / 100, 2) }}
+                                @can('stock:update')
+                                    @if ($p->balanceCents() > 0)
+                                        <button type="button" wire:click="openSupplierPayment({{ $p->id }})" class="btn btn-sm btn-outline-primary">{{ __('Record Payment') }}</button>
+                                    @endif
+                                @endcan
+                            </td>
                             <td class="text-center pe-3 text-muted">{{ $p->createdBy?->name ?? '-' }}</td>
                         </tr>
                         @empty
                         <tr>
-                            <td colspan="9" class="text-center text-muted py-4">{{ __('No purchase history available.') }}</td>
+                            <td colspan="12" class="text-center text-muted py-4">{{ __('No purchase history available.') }}</td>
                         </tr>
                         @endforelse
                     </tbody>

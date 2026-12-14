@@ -9,13 +9,23 @@ use App\Models\ProductVariation;
 use App\Models\Warranty;
 use App\Models\Shop;
 use App\Models\Sale;
+use App\Models\SaleItem;
 use App\Models\Customer;
+use App\Models\Deposit;
+use Livewire\Attributes\Locked;
 use App\Models\CashRegisterSession;
 use App\Models\PaymentMethod;
 use App\Models\CustomItem;
 use App\Models\Category;
 use App\Services\SaleService;
 use App\Services\AuditLogger;
+use App\Services\CheckoutAmounts;
+use App\Services\Money;
+use App\Services\SaleInventory;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
 use Illuminate\Support\Str;
 
 class Pos extends Component
@@ -49,6 +59,11 @@ class Pos extends Component
     public $payment_attachment;
     public $is_split_payment = false;
     public $split_payments = [];
+    public $advanceReference = '';
+    #[Locked]
+    public $advanceId = null;
+    #[Locked]
+    public $advanceAmount = 0;
 
     // Custom Item Modal
     public $custom_item_name = '';
@@ -70,6 +85,8 @@ class Pos extends Component
     public $lastSaleId = null;
     public $lastReceiptNo = null;
     public $lastSaleTotal = null;
+    #[Locked]
+    public string $checkoutToken;
 
     // Register Opening Modal for POS
     public $showOpenRegisterModal = false;
@@ -96,6 +113,7 @@ class Pos extends Component
         if ($propertyName == 'customer_name') {
             if (empty($this->customer_name)) {
                 $this->customer_id = null;
+                $this->removeAdvance();
                 $this->customers = [];
                 return;
             }
@@ -161,6 +179,7 @@ class Pos extends Component
     }
 
     public function mount() {
+        $this->checkoutToken = (string) Str::uuid();
         $shop = Shop::first();
         if ($shop) {
             $this->gst_percent = $shop->gst_percent;
@@ -188,7 +207,7 @@ class Pos extends Component
             if (empty($this->split_payments)) {
                 $this->initSplitPayments();
             }
-            $total = (float) $this->grand_total;
+            $total = $this->amountDueCents() / 100;
             $currentAllocated = $this->getSplitPaidTotal();
             if ($currentAllocated == 0 && $total > 0) {
                 $method = isset($this->split_payments[$this->payment_method]) ? $this->payment_method : 'cash';
@@ -201,31 +220,55 @@ class Pos extends Component
 
     public function fillRemainder($methodCode)
     {
-        $grandTotal = (float) $this->grand_total;
-        $otherAllocated = 0.0;
-        foreach ($this->split_payments as $code => $data) {
-            if ($code !== $methodCode) {
-                $otherAllocated += (float) ($data['amount'] ?? 0);
-            }
-        }
-        $remainder = max(0, round($grandTotal - $otherAllocated, 2));
+        $otherAllocations = collect($this->split_payments)->except($methodCode)
+            ->sum(fn ($payment) => Money::cents($payment['amount'] ?? 0));
         if (isset($this->split_payments[$methodCode])) {
-            $this->split_payments[$methodCode]['amount'] = $remainder > 0 ? number_format($remainder, 2, '.', '') : '0.00';
+            $this->split_payments[$methodCode]['amount'] = Money::amount(max(0, $this->amountDueCents() - $otherAllocations));
         }
     }
 
     public function getSplitPaidTotal(): float
     {
-        $total = 0.0;
-        foreach ($this->split_payments as $data) {
-            $total += (float) ($data['amount'] ?? 0);
-        }
-        return round($total, 2);
+        return collect($this->split_payments)->sum(fn ($payment) => Money::cents($payment['amount'] ?? 0)) / 100;
     }
 
     public function getSplitRemainingAmount(): float
     {
-        return round((float) $this->grand_total - $this->getSplitPaidTotal(), 2);
+        return ($this->amountDueCents() - Money::cents($this->getSplitPaidTotal())) / 100;
+    }
+
+    private function amountDueCents(): int
+    {
+        return Money::cents($this->grand_total) - $this->advanceAmount;
+    }
+
+    public function applyAdvance(): void
+    {
+        $this->validate(['advanceReference' => 'required|string|max:50']);
+        $deposit = $this->availableAdvance()->first();
+        if (!$deposit || $deposit->receivedCents() <= 0 || $deposit->receivedCents() > Money::cents($deposit->total_amount)
+            || Money::cents($this->grand_total) < Money::cents($deposit->total_amount)
+            || ($deposit->status === 'completed' && $deposit->receivedCents() !== Money::cents($deposit->total_amount))) {
+            $this->addError('advanceReference', __('Select an unused advance for this customer and include its full agreed amount in the sale.'));
+            return;
+        }
+        $this->advanceId = $deposit->id;
+        $this->advanceAmount = $deposit->receivedCents();
+    }
+
+    public function removeAdvance(): void
+    {
+        $this->reset(['advanceId', 'advanceAmount', 'advanceReference']);
+    }
+
+    private function availableAdvance()
+    {
+        return Deposit::where('reference_no', strtoupper(trim($this->advanceReference)))
+            ->where('customer_id', $this->customer_id)
+            ->whereNotNull('customer_id')
+            ->whereIn('status', ['pending', 'completed'])
+            ->whereNull('applied_sale_id')
+            ->with('movements');
     }
 
     public function add($scannedIdentifier = null) {
@@ -553,25 +596,31 @@ class Pos extends Component
             'pos_closing_note' => 'nullable|string|max:1000',
         ]);
 
-        $overdueSession = CashRegisterSession::previousDayUnclosedSession();
-        if (!$overdueSession) {
+        $result = DB::transaction(function () {
+            $register = CashRegisterSession::where('status', 'open')->latest('opened_at')->lockForUpdate()->first();
+            if (!$register || !$register->opened_at->isBefore(today())) {
+                return null;
+            }
+            $expected = $register->calculateExpectedCash();
+            $actual = round((float) $this->pos_closing_balance, 2);
+            $difference = round($actual - $expected, 2);
+            $register->update([
+                'closing_balance' => $actual,
+                'expected_closing_balance' => $expected,
+                'difference' => $difference,
+                'closed_by' => auth()->id(),
+                'closed_at' => now(),
+                'note' => $this->pos_closing_note,
+                'status' => 'closed',
+            ]);
+            return [$register, $expected, $actual, $difference];
+        }, 3);
+
+        if (!$result) {
             $this->showClosePreviousDayModal = false;
             return;
         }
-
-        $expected = $overdueSession->calculateExpectedCash();
-        $actual = (float) $this->pos_closing_balance;
-        $diff = round($actual - $expected, 2);
-
-        $overdueSession->update([
-            'closing_balance' => $actual,
-            'expected_closing_balance' => $expected,
-            'difference' => $diff,
-            'closed_by' => auth()->id(),
-            'closed_at' => now(),
-            'note' => $this->pos_closing_note,
-            'status' => 'closed',
-        ]);
+        [$overdueSession, $expected, $actual, $diff] = $result;
 
         AuditLogger::log(
             'register_closed_delayed',
@@ -655,6 +704,12 @@ class Pos extends Component
             return;
         }
 
+        $posted = Sale::where('checkout_token', $this->checkoutToken)->first();
+        if ($posted) {
+            $this->showCompletedSale($posted);
+            return;
+        }
+
         // Option B Strict Date Cutoff:
         // 1. Check if an unclosed session from yesterday/past days exists -> MUST close it first!
         $overdueSession = CashRegisterSession::previousDayUnclosedSession();
@@ -688,28 +743,6 @@ class Pos extends Component
             return;
         }
 
-        if ($this->is_split_payment) {
-            $paidTotal = $this->getSplitPaidTotal();
-            $grandTotal = (float) $this->grand_total;
-            if (abs($paidTotal - $grandTotal) > 0.01) {
-                session()->flash('failed', __('Total payments (:paid) must equal the sale grand total (:total). Remaining: :rem', [
-                    'paid' => number_format($paidTotal, 2),
-                    'total' => number_format($grandTotal, 2),
-                    'rem' => number_format($this->getSplitRemainingAmount(), 2),
-                ]));
-                return;
-            }
-            if ($paidTotal <= 0) {
-                session()->flash('failed', __('Please enter payment amounts.'));
-                return;
-            }
-        } else {
-            $this->validate([
-                'payment_method' => 'required|exists:payment_methods,code',
-                'payment_reference' => $this->payment_method === 'other' ? 'required|string|max:255' : 'nullable|string|max:255',
-            ]);
-        }
-
         // Validate sale items
         $this->validate([
             'payment_attachment' => 'nullable|file|mimes:jpg,jpeg,png,pdf|max:3072',
@@ -720,263 +753,179 @@ class Pos extends Component
             'sale_items.*.item_name' => 'required|string|max:255',
             'sale_items.*.warranty_id' => 'nullable|exists:warranties,id',
             'sale_items.*.attributes_and_values' => 'nullable|array',
-            'sale_items.*.quantity' => 'required|integer|min:1',
-            'sale_items.*.discount' => 'required|numeric',
-            'sale_items.*.price' => 'required|numeric',
-            'sale_items.*.purchase_price' => 'nullable|numeric',
-            'sale_items.*.total' => 'required|numeric',
+            'sale_items.*.quantity' => CheckoutAmounts::QUANTITY_RULE,
+            'sale_items.*.discount' => CheckoutAmounts::MONEY_RULE,
+            'sale_items.*.price' => CheckoutAmounts::MONEY_RULE,
+            'sale_items.*.purchase_price' => 'nullable|numeric|decimal:0,2|min:0|max:99999999.99',
+            'sale_items.*.category_id' => 'nullable|exists:categories,id',
+            'customer_id' => 'nullable|exists:customers,id',
         ]);
 
-        // Pre-validate stock for catalog products & variations
-        foreach ($this->sale_items as $itemKey => $item) {
-            if (!empty($item['product_variation_id'])) {
-                $variation = ProductVariation::find($item['product_variation_id']);
-                if (!$variation || $variation->product_id != ($item['product_id'] ?? null) || $variation->quantity < $item['quantity']) {
-                    session()->flash('failed', __('Insufficient stock for variation [:name]. Requested: :req, Available: :stock.', [
-                        'name' => $item['item_name'],
-                        'req' => $item['quantity'],
-                        'stock' => $variation ? $variation->quantity : 0,
-                    ]));
-                    return;
-                }
-                // Always persist the selected variation's canonical attributes in the cart.
-                if (isset($this->sale_items[$itemKey])) {
-                    $this->sale_items[$itemKey]['attributes_and_values'] = $variation->attributes_and_values ?? [];
-                    $this->sale_items[$itemKey]['variation_name'] = $variation->variation_name;
-                    $this->sale_items[$itemKey]['sku'] = $variation->sku ?: $this->sale_items[$itemKey]['sku'];
-                    $this->sale_items[$itemKey]['serial_no'] = $variation->serial_no ?: $this->sale_items[$itemKey]['serial_no'];
-                }
-            } elseif (!empty($item['product_id'])) {
-                $product = Product::find($item['product_id']);
-                if (!$product) {
-                    session()->flash('failed', __('Product not found for item [:name].', ['name' => $item['item_name']]));
-                    return;
-                }
-                if ($product->quantity < $item['quantity']) {
-                    session()->flash('failed', __('Insufficient stock for [:name]. Requested: :req, In stock: :stock.', [
-                        'name' => $product->name,
-                        'req' => $item['quantity'],
-                        'stock' => $product->quantity,
-                    ]));
-                    return;
-                }
-            }
-        }
-
-        // Handle payment attachment upload
-        $attachmentPath = null;
-        if ($this->payment_attachment) {
-            $directory = 'uploads/payments';
-            if (!is_dir(public_path($directory))) {
-                mkdir(public_path($directory), 0755, true);
-            }
-            $ext = $this->payment_attachment->getClientOriginalExtension();
-            $filename = Str::random(40) . '.' . $ext;
-            $attachmentPath = $this->payment_attachment->storeAs($directory, $filename, 'public_direct');
-        }
-
-        $currentSession = CashRegisterSession::currentOpenSession();
-
-        $primaryMethod = $this->payment_method;
-        if ($this->is_split_payment) {
-            $activePayments = collect($this->split_payments)->filter(fn($p) => (float)($p['amount'] ?? 0) > 0);
-            $primaryMethod = $activePayments->count() > 1 ? 'split' : ($activePayments->keys()->first() ?: 'cash');
-        }
-
-        $sale = Sale::create([
-            'total_price' => $this->grand_total,
-            'gst' => $this->gst,
-            'discount' => $this->discount,
-            'created_by' => auth()->user()->id,
-            'payment_method' => $primaryMethod,
-            'payment_reference' => !empty(trim($this->payment_reference)) ? trim($this->payment_reference) : null,
-            'payment_attachment' => $attachmentPath,
-            'cash_register_session_id' => $currentSession?->id,
-        ]);
-
-        if ($this->is_split_payment) {
-            foreach ($this->split_payments as $methodCode => $pData) {
-                $pAmt = (float) ($pData['amount'] ?? 0);
-                if ($pAmt > 0) {
-                    $sale->payments()->create([
-                        'payment_method' => $methodCode,
-                        'amount' => $pAmt,
-                        'reference' => !empty(trim($pData['reference'] ?? '')) ? trim($pData['reference']) : null,
-                    ]);
-                }
-            }
-        } else {
-            $sale->payments()->create([
-                'payment_method' => $this->payment_method,
-                'amount' => (float) $this->grand_total,
-                'reference' => !empty(trim($this->payment_reference)) ? trim($this->payment_reference) : null,
-            ]);
-        }
-
-        $profit_total = 0;
         $shop = Shop::first();
-        $deductVatFromProfit = (bool) ($shop?->settings['deduct_vat_from_profit'] ?? false);
-        foreach ($this->sale_items as $item) {
-            $purchase_price = 0;
-
-            if (!empty($item['product_variation_id'])) {
-                $variation = ProductVariation::find($item['product_variation_id']);
-                $purchase_price = $variation ? (float) $variation->purchase_price : ($item['purchase_price'] ?? 0);
-
-                if ($variation) {
-                    $variation->decrement('quantity', (int) $item['quantity']);
-                }
-
-                // Also decrease total product stock
-                if (!empty($item['product_id'])) {
-                    $product = Product::find($item['product_id']);
-                    if ($product) {
-                        $product->decrement('quantity', (int) $item['quantity']);
-                    }
-                }
-            } elseif (!empty($item['product_id'])) {
-                $product = collect($this->products)->firstWhere('id', $item['product_id']) ?: Product::find($item['product_id']);
-                $purchase_price = $product ? (float) $product->purchase_price : ($item['purchase_price'] ?? 0);
-
-                if ($product) {
-                    $product->decrement('quantity', (int) $item['quantity']);
-                }
-            } else {
-                $purchase_price = (float) ($item['purchase_price'] ?? 0);
-            }
-
-            // Calculate profit for item
-            $profit_per_unit = $item['price'] - $purchase_price;
-            $itemVat = (!empty($item['is_vatable']) && $this->gst_percent > 0 && $deductVatFromProfit)
-                ? round((float) $item['total'] * ($this->gst_percent / 100), 2)
-                : 0;
-            $profit_total_for_item = ($profit_per_unit * $item['quantity']) - $item['discount'] - $itemVat;
-            $profit_total += $profit_total_for_item;
-
-            $catId = !empty($item['category_id'])
-                ? (int) $item['category_id']
-                : ($item['product_id'] ? Product::find($item['product_id'])?->category_id : null);
-
-            // Create the sale item entry
-            $sale->saleItems()->create([
-                'product_id' => $item['product_id'] ?? null,
-                'product_variation_id' => $item['product_variation_id'] ?? null,
-                'category_id' => $catId,
-                'item_name' => $item['item_name'] ?? null,
-                'warranty_id' => empty($item['warranty_id']) ? null : $item['warranty_id'],
-                'warranty_description' => !empty($item['warranty_description']) ? $item['warranty_description'] : null,
-                'attributes_and_values' => $item['attributes_and_values'] ?? [],
-                'quantity' => $item['quantity'],
-                'purchase_price' => $purchase_price,
-                'price' => $item['price'],
-                'discount' => $item['discount'],
-                'total' => $item['total'],
-                'profit' => $profit_total_for_item,
-                'is_vatable' => !empty($item['is_vatable']),
-                'show_warranty_on_receipt' => !empty($item['show_warranty_on_receipt']),
-                'show_serial_on_receipt' => !empty($item['show_serial_on_receipt']),
+        $taxRate = (float) ($shop?->gst_percent ?? 0);
+        $items = $this->sale_items;
+        foreach ($items as &$item) {
+            unset($item['original_vat'], $item['original_total'], $item['original_taxable']);
+        }
+        unset($item);
+        $totals = CheckoutAmounts::calculate($items, $taxRate);
+        CheckoutAmounts::validateTotals($totals);
+        $amountDue = Money::cents($totals['grand_total']) - $this->advanceAmount;
+        if ($amountDue < 0) {
+            $this->addError('advanceReference', __('The advance exceeds the sale total.'));
+            return;
+        }
+        if (!$this->is_split_payment && !($this->advanceId && $amountDue === 0)) {
+            $this->validate([
+                'payment_method' => ['required', Rule::exists('payment_methods', 'code')->where('is_active', true)],
+                'payment_reference' => $this->payment_method === 'other' ? 'required|string|max:255' : 'nullable|string|max:255',
             ]);
         }
 
-        // Update the sale with total profit
-        $sale->update(['profit' => $profit_total]);
-
-        if (!empty($this->customer_id)) {
-            $sale->update(['customer_id' => $this->customer_id]);
-        } elseif (!empty(trim($this->customer_name ?? '')) || !empty(trim($this->customer_phone_no ?? ''))) {
-            $custName = trim($this->customer_name ?? '');
-            $custPhone = trim($this->customer_phone_no ?? '');
-            $customer = Customer::create([
-                'name' => $custName ?: ($custPhone ?: 'Customer'),
-                'phone_no' => $custPhone ?: null,
-            ]);
-            $sale->update(['customer_id' => $customer->id]);
+        if ($this->is_split_payment) {
+            try {
+                $payments = CheckoutAmounts::payments($this->split_payments, $amountDue);
+            } catch (ValidationException $exception) {
+                $this->addError('split_payments', $exception->validator->errors()->first());
+                return;
+            }
+        } elseif ($amountDue > 0 || !$this->advanceId) {
+            $payments = [[
+                'payment_method' => $this->payment_method,
+                'amount' => Money::amount($amountDue),
+                'reference' => trim($this->payment_reference ?? '') ?: null,
+            ]];
         } else {
-            $sale->update(['customer_id' => null]);
+            $payments = [];
         }
 
-        // Record Audit Log for who performed the sale
-        AuditLogger::log(
-            'pos_sale',
-            __(':user completed sale :receipt for :total via :payment (Items: :items)', [
-                'user' => auth()->user()->name,
-                'receipt' => $sale->receipt_no,
-                'total' => number_format($sale->total_price, 2),
-                'payment' => ucfirst(str_replace('_', ' ', $sale->payment_method)),
-                'items' => count($this->sale_items)
-            ]),
-            $sale,
-            [
-                'receipt_no' => $sale->receipt_no,
-                'total_price' => $sale->total_price,
-                'payment_method' => $sale->payment_method,
-                'payment_reference' => $sale->payment_reference,
-                'items_count' => count($this->sale_items)
-            ]
+        $attachmentPath = $this->payment_attachment?->storeAs(
+            'uploads/payments',
+            Str::random(40) . '.' . $this->payment_attachment->getClientOriginalExtension(),
+            'public_direct'
         );
-
-        $autoPrintNotice = '';
         try {
-            $printerManager = app(\App\Services\PrinterManagerService::class);
-            $posSettings = $printerManager->getSettings()['pos'];
-            if (!empty($posSettings['auto_print_on_sale'])) {
-                $printResult = $printerManager->printPosReceipt($sale);
-                if (!empty($printResult['success'])) {
-                    $autoPrintNotice = ' (' . __('Receipt auto-printed') . ')';
+            $sale = DB::transaction(function () use ($todaySession, $shop, $taxRate, $totals, $payments, $attachmentPath) {
+                $register = CashRegisterSession::whereKey($todaySession->id)->lockForUpdate()->first();
+                $posted = Sale::where('checkout_token', $this->checkoutToken)->first();
+                if ($posted) {
+                    return $posted;
                 }
+                if (!$register || $register->status !== 'open' || !$register->opened_at->isToday()) {
+                    throw ValidationException::withMessages(['sale_items' => __('Open today’s cash register before completing the sale.')]);
+                }
+
+                $deposit = null;
+                if ($this->advanceId) {
+                    $deposit = $this->availableAdvance()->whereKey($this->advanceId)->lockForUpdate()->first();
+                    if (!$deposit || $deposit->receivedCents() !== $this->advanceAmount
+                        || Money::cents($totals['grand_total']) < Money::cents($deposit->total_amount)
+                        || ($deposit->status === 'completed' && $deposit->receivedCents() !== Money::cents($deposit->total_amount))) {
+                        throw ValidationException::withMessages(['advanceReference' => __('The advance changed. Remove it and apply it again.')]);
+                    }
+                    $payments[] = ['payment_method' => 'advance', 'amount' => Money::amount($this->advanceAmount), 'reference' => $deposit->reference_no];
+                }
+
+                $primaryMethod = count($payments) > 1 ? 'split' : ($payments[0]['payment_method'] ?? $this->payment_method);
+                $sale = Sale::create([
+                    'checkout_token' => $this->checkoutToken,
+                    'total_price' => $totals['grand_total'],
+                    'gst' => $totals['gst'],
+                    'tax_rate' => $taxRate,
+                    'discount' => $totals['discount'],
+                    'created_by' => auth()->id(),
+                    'payment_method' => $primaryMethod,
+                    'payment_reference' => count($payments) === 1 ? $payments[0]['reference'] : null,
+                    'payment_attachment' => $attachmentPath,
+                    'cash_register_session_id' => $register->id,
+                ]);
+                $sale->payments()->createMany($payments);
+                $deposit?->update([
+                    'applied_sale_id' => $sale->id,
+                    'remaining_balance' => '0.00',
+                    'status' => 'completed',
+                    'updated_by' => auth()->id(),
+                ]);
+
+                $items = SaleInventory::adjust($totals['items']);
+                $deductVat = (bool) ($shop?->settings['deduct_vat_from_profit'] ?? false);
+                $profitTotal = 0;
+                foreach ($items as $item) {
+                    unset($item['historical_cost']);
+                    $attributes = SaleItem::checkoutAttributes($item, $deductVat);
+                    $sale->saleItems()->create($attributes);
+                    $profitTotal += Money::cents($attributes['profit']);
+                }
+
+                $customerId = $this->customer_id ?: null;
+                $name = trim($this->customer_name ?? '');
+                $phone = trim($this->customer_phone_no ?? '');
+                if (!$customerId && ($name !== '' || $phone !== '')) {
+                    $customerId = Customer::create(['name' => $name ?: $phone, 'phone_no' => $phone ?: null])->id;
+                }
+                $sale->update(['profit' => Money::amount($profitTotal), 'customer_id' => $customerId]);
+
+                AuditLogger::log(
+                    'pos_sale',
+                    __(':user completed sale :receipt for :total via :payment (Items: :items)', [
+                        'user' => auth()->user()->name,
+                        'receipt' => $sale->receipt_no,
+                        'total' => $sale->total_price,
+                        'payment' => $sale->payment_method,
+                        'items' => count($items),
+                    ]),
+                    $sale,
+                    ['receipt_no' => $sale->receipt_no, 'total_price' => $sale->total_price, 'payments' => $payments]
+                );
+                return $sale;
+            }, 3);
+        } catch (\Throwable $exception) {
+            if ($attachmentPath) {
+                Storage::disk('public_direct')->delete($attachmentPath);
             }
-        } catch (\Throwable $e) {
-            \Illuminate\Support\Facades\Log::warning('POS auto-print failed: ' . $e->getMessage());
+            if ($exception instanceof ValidationException) {
+                $this->errorMessage = $exception->validator->errors()->first();
+                session()->flash('failed', $this->errorMessage);
+                return;
+            }
+            throw $exception;
         }
 
-        $this->clearPos();
+        if (!$sale->wasRecentlyCreated && $attachmentPath) {
+            Storage::disk('public_direct')->delete($attachmentPath);
+        }
 
-        // Show the persistent "Sale Complete" overlay with Print + Close buttons
-        $this->lastSaleId    = $sale->id;
+        if ($sale->wasRecentlyCreated) {
+            try {
+                $printerManager = app(\App\Services\PrinterManagerService::class);
+                if (!empty($printerManager->getSettings()['pos']['auto_print_on_sale'])) {
+                    $printerManager->printPosReceipt($sale);
+                }
+            } catch (\Throwable $exception) {
+                report($exception);
+            }
+        }
+
+        $this->showCompletedSale($sale);
+    }
+
+    private function showCompletedSale(Sale $sale): void
+    {
+        $this->clearPos();
+        $this->resetValidation();
+        $this->lastSaleId = $sale->id;
         $this->lastReceiptNo = $sale->receipt_no;
         $this->lastSaleTotal = number_format($sale->total_price, 2);
         $this->showSaleSuccess = true;
     }
 
     protected function calculate() {
-        $this->subtotal = 0;
-        $vatTotal = 0;
-
-        $this->sale_items = collect($this->sale_items)->map(function ($item) use (&$vatTotal) {
-            try {
-                $item['total'] = number_format($item['price'] * $item['quantity'], '2', '.', '');
-                $item['total'] -= $item['discount'];
-                $this->subtotal += (float) $item['price'] * (int) $item['quantity'];
-
-                if (!empty($item['is_vatable'])) {
-                    $vatTotal += $this->gst_percent > 0
-                        ? round((float) $item['total'] * ((float) $this->gst_percent / 100), 2)
-                        : 0;
-                }
-            } catch (\Throwable $th) {
-                return $item;
-            }
-            return $item;
-        })->toArray();
-
-        try {
-            $this->subtotal = (float) $this->subtotal;
-            $this->discount = (float) collect($this->sale_items)->sum('discount');
-            $this->gst_percent = (float) $this->gst_percent;
-
-            // Deduct the configured percentage directly from VATable sale prices.
-            $this->gst = $this->gst_percent > 0
-                ? round($vatTotal, 2)
-                : 0;
-            $this->grand_total = $this->subtotal - $this->discount;
-            $this->subtotal -= $this->gst;
-        } catch (\Throwable $th) {
-            return;
-        }
-
-        $this->subtotal = number_format($this->subtotal, 2, '.', '');
-        $this->gst = number_format($this->gst, 2, '.', '');
-        $this->grand_total = number_format($this->grand_total, 2, '.', '');
+        $totals = CheckoutAmounts::calculate($this->sale_items, (float) $this->gst_percent);
+        $this->sale_items = $totals['items'];
+        $this->subtotal = $totals['subtotal'];
+        $this->discount = $totals['discount'];
+        $this->gst = $totals['gst'];
+        $this->grand_total = $totals['grand_total'];
     }
 
     public function dismissSaleSuccess()
@@ -1062,6 +1011,9 @@ class Pos extends Component
     }
 
     public function setCustomer($customer_id) {
+        if ($this->customer_id != $customer_id) {
+            $this->removeAdvance();
+        }
         $this->customer_id = $customer_id;
         $customer = Customer::find($customer_id);
         $this->customer_name = $customer?->name;
@@ -1078,6 +1030,8 @@ class Pos extends Component
             'discount',
             'gst',
             'grand_total',
+            'customer_id',
+            'customers',
             'customer_name',
             'customer_phone_no',
             'custom_item_name',
@@ -1093,6 +1047,8 @@ class Pos extends Component
         $this->payment_method = 'cash';
         $this->is_split_payment = false;
         $this->initSplitPayments();
+        $this->removeAdvance();
+        $this->checkoutToken = (string) Str::uuid();
     }
 
     public function render()

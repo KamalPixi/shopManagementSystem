@@ -54,7 +54,7 @@ class StockCostPriceEditTest extends TestCase
         ]);
     }
 
-    public function test_single_product_cost_price_can_be_edited_and_saved(): void
+    public function test_catalog_cost_can_be_edited_without_rewriting_the_purchase(): void
     {
         $product = Product::create([
             'name' => 'USB-C Cable 2m',
@@ -92,7 +92,8 @@ class StockCostPriceEditTest extends TestCase
 
         $this->assertDatabaseHas('product_purchases', [
             'id' => $purchase->id,
-            'purchase_price' => 8.50,
+            'purchase_price' => 5.00,
+            'quantity' => 10,
         ]);
     }
 

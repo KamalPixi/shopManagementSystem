@@ -49,7 +49,7 @@ class Settings extends Component
         'postal_code' => 'nullable|string|max:10',
         'country' => 'nullable|string|max:100',
         'email' => 'nullable|string|max:255',
-        'gst_percent' => 'nullable|numeric',
+        'gst_percent' => 'nullable|numeric|min:0|max:100',
         'currency' => 'nullable|string|max:3',
         'timezone' => 'nullable|string|max:100',
         'language' => 'nullable|string|in:en,fr',
@@ -153,6 +153,7 @@ class Settings extends Component
             foreach ($sales as $sale) {
                 $saleProfitTotal = 0.0;
                 foreach ($sale->saleItems as $item) {
+                    $item->setRelation('sale', $sale);
                     $itemProfit = $item->getCalculatedProfit($deductVat, $gstPercent);
                     $item->update(['profit' => $itemProfit]);
                     $saleProfitTotal += $itemProfit;

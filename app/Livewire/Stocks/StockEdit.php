@@ -9,7 +9,9 @@ use App\Models\Category;
 use App\Models\Brand;
 use App\Models\Supplier;
 use App\Models\Warranty;
-use App\Models\PaymentMethod;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
+use Livewire\Attributes\Locked;
 use App\Services\AuditLogger;
 use App\Services\VariationGenerator;
 use Illuminate\Validation\Rule;
@@ -17,7 +19,10 @@ use Illuminate\Validation\Rule;
 class StockEdit extends Component
 {
     use ValidatesSerialNumbers;
+    #[Locked]
     public $product_id;
+    #[Locked]
+    public $originalStock = [];
     public $product;
 
     public $productAttributes = [
@@ -38,11 +43,6 @@ class StockEdit extends Component
     public $remark;
     public $status = 1;
     public $supplier_id = null;
-    public $purchase_date;
-    public $payment_method_id;
-    public $payment_reference;
-    public $payment_status = 'unpaid';
-    public $paid_amount = 0;
 
     // Enhancements
     public $is_vatable = 1;
@@ -67,18 +67,13 @@ class StockEdit extends Component
             ],
             'price' => $this->has_variations ? 'nullable|numeric|min:0' : 'required|numeric|min:0',
             'purchase_price' => 'nullable|numeric|min:0',
-            'quantity' => $this->has_variations ? 'nullable|numeric|min:0' : 'required|numeric|min:0',
+            'quantity' => $this->has_variations ? 'nullable|integer|min:0' : 'required|integer|min:0',
             'is_vatable' => 'boolean',
             'low_stock_threshold' => 'nullable|integer|min:0',
             'has_variations' => 'boolean',
             'remark' => 'nullable|string|max:255',
             'status' => 'nullable|numeric|in:0,1',
             'supplier_id' => 'nullable|integer|exists:suppliers,id',
-            'purchase_date' => 'nullable|date_format:Y-m-d',
-            'payment_method_id' => 'nullable|exists:payment_methods,id',
-            'payment_reference' => 'nullable|string|max:255',
-            'payment_status' => 'required|in:unpaid,partial,paid',
-            'paid_amount' => 'nullable|numeric|min:0',
             'productAttributes' => 'nullable|array',
             'productAttributes.*' => 'nullable|array',
             'productAttributes.*.name' => 'nullable|string|max:100',
@@ -115,17 +110,7 @@ class StockEdit extends Component
         ])->toArray();
 
         $this->status = $this->product->status == 'Active' ? 1 : 0;
-        $latestPurchase = $this->product->productPurchases()->orderBy('created_at', 'desc')->first();
-        $this->supplier_id = $latestPurchase?->supplier_id;
-        $this->purchase_date = $latestPurchase?->purchase_date?->format('Y-m-d');
-        $this->payment_method_id = $latestPurchase?->payment_method_id;
-        $this->payment_reference = $latestPurchase?->payment_reference;
-        $this->payment_status = $latestPurchase?->payment_status ?: 'unpaid';
-        $this->paid_amount = $latestPurchase?->paid_amount ?: 0;
-
-        if ((is_null($this->purchase_price) || $this->purchase_price === '' || (float) $this->purchase_price === 0.0) && $latestPurchase && (float) $latestPurchase->purchase_price > 0) {
-            $this->purchase_price = $latestPurchase->purchase_price;
-        }
+        $this->originalStock = $this->stockSnapshot($this->product);
 
         // Load variations
         $this->variations = $this->product->variations->map(fn($v) => [
@@ -227,6 +212,7 @@ class StockEdit extends Component
     }
 
     public function update() {
+        abort_unless(auth()->user()->hasPermissionTo('stock:update'), 403);
         $this->validateSerialNumbers();
         $validated = $this->validate();
 
@@ -258,18 +244,43 @@ class StockEdit extends Component
         $validated['has_variations'] = (bool) $this->has_variations;
         $validated['low_stock_threshold'] = !is_null($this->low_stock_threshold) && $this->low_stock_threshold !== '' ? (int) $this->low_stock_threshold : null;
 
-        $this->product->update($validated);
+        if ($this->has_variations && !$this->variations) {
+            throw ValidationException::withMessages(['variations' => __('Add at least one variation.')]);
+        }
 
-        // Sync variations
-        if ($this->has_variations && count($this->variations) > 0) {
+        DB::transaction(function () use ($validated) {
+            $this->product = Product::with('variations')->lockForUpdate()->findOrFail($this->product_id);
+            if ($this->stockSnapshot($this->product) !== $this->originalStock) {
+                throw ValidationException::withMessages(['quantity' => __('Stock changed since this page opened. Reload before saving.')]);
+            }
+            $this->product->update($validated);
+
             $keptIds = [];
-            foreach ($this->variations as $var) {
-                if (!empty($var['id'])) {
-                    $existing = ProductVariation::find($var['id']);
-                    if ($existing) {
-                        $existing->update([
+            if ($this->has_variations) {
+                foreach ($this->variations as $var) {
+                    if (!empty($var['id'])) {
+                        $existing = $this->product->variations->find($var['id']);
+                        if (!$existing || in_array($existing->id, $keptIds, true)) {
+                            throw ValidationException::withMessages(['variations' => __('A variation is repeated or does not belong to this product.')]);
+                        }
+                        if ($existing) {
+                            $existing->update([
+                                'variation_name' => trim($var['variation_name']),
+                                'supplier_id' => !empty($var['supplier_id']) ? (int) $var['supplier_id'] : null,
+                                'attributes_and_values' => $var['attributes_and_values'] ?? [],
+                                'sku' => !empty($var['sku']) ? trim($var['sku']) : null,
+                                'serial_no' => !empty($var['serial_no']) ? trim($var['serial_no']) : null,
+                                'price' => (float) $var['price'],
+                                'purchase_price' => (float) ($var['purchase_price'] ?? 0),
+                                'quantity' => (int) $var['quantity'],
+                                'low_stock_threshold' => !empty($var['low_stock_threshold']) ? (int) $var['low_stock_threshold'] : null,
+                            ]);
+                            $keptIds[] = $existing->id;
+                        }
+                    } else {
+                        $newVar = $this->product->variations()->create([
                             'variation_name' => trim($var['variation_name']),
-                            'supplier_id' => !empty($var['supplier_id']) ? (int) $var['supplier_id'] : null,
+                            'supplier_id' => !empty($var['supplier_id']) ? (int) $var['supplier_id'] : (!empty($validated['supplier_id']) ? (int) $validated['supplier_id'] : null),
                             'attributes_and_values' => $var['attributes_and_values'] ?? [],
                             'sku' => !empty($var['sku']) ? trim($var['sku']) : null,
                             'serial_no' => !empty($var['serial_no']) ? trim($var['serial_no']) : null,
@@ -277,81 +288,50 @@ class StockEdit extends Component
                             'purchase_price' => (float) ($var['purchase_price'] ?? 0),
                             'quantity' => (int) $var['quantity'],
                             'low_stock_threshold' => !empty($var['low_stock_threshold']) ? (int) $var['low_stock_threshold'] : null,
+                            'created_by' => auth()->id(),
                         ]);
-                        $keptIds[] = $existing->id;
+                        $keptIds[] = $newVar->id;
                     }
-                } else {
-                    $newVar = $this->product->variations()->create([
-                        'variation_name' => trim($var['variation_name']),
-                        'supplier_id' => !empty($var['supplier_id']) ? (int) $var['supplier_id'] : (!empty($validated['supplier_id']) ? (int) $validated['supplier_id'] : null),
-                        'attributes_and_values' => $var['attributes_and_values'] ?? [],
-                        'sku' => !empty($var['sku']) ? trim($var['sku']) : null,
-                        'serial_no' => !empty($var['serial_no']) ? trim($var['serial_no']) : null,
-                        'price' => (float) $var['price'],
-                        'purchase_price' => (float) ($var['purchase_price'] ?? 0),
-                        'quantity' => (int) $var['quantity'],
-                        'low_stock_threshold' => !empty($var['low_stock_threshold']) ? (int) $var['low_stock_threshold'] : null,
-                        'created_by' => auth()->id(),
-                    ]);
-                    $keptIds[] = $newVar->id;
                 }
             }
-            // Remove deleted variations
-            $this->product->variations()->whereNotIn('id', $keptIds)->delete();
-        }
+            $removed = $this->product->variations()->whereNotIn('id', $keptIds);
+            if ((clone $removed)->whereHas('saleItems')->exists()) {
+                throw ValidationException::withMessages(['variations' => __('A variation with sales history cannot be removed.')]);
+            }
+            $removed->delete();
 
-        $productPurchase = $this->product->productPurchases()->orderBy('created_at', 'desc')->first();
-        if ($productPurchase) {
-            $productPurchase->update([
-                'supplier_id' => !empty($validated['supplier_id']) ? $validated['supplier_id'] : null,
-                'purchase_date' => !empty($validated['purchase_date']) ? $validated['purchase_date'] : null,
-                'purchase_price' => !empty($validated['purchase_price']) ? $validated['purchase_price'] : 0,
-                'sale_price' => $validated['price'],
-                'quantity' => $validated['quantity'],
-                'attributes_and_values' => $attributeArray,
-                'payment_method_id' => $validated['payment_method_id'] ?? null,
-                'payment_reference' => $validated['payment_reference'] ?? null,
-                'payment_status' => $validated['payment_status'] ?? 'unpaid',
-                'paid_amount' => $validated['paid_amount'] ?? 0,
-            ]);
-        } elseif (!empty($validated['purchase_price']) || !empty($validated['supplier_id'])) {
-            $this->product->productPurchases()->create([
-                'supplier_id' => !empty($validated['supplier_id']) ? $validated['supplier_id'] : null,
-                'purchase_date' => !empty($validated['purchase_date']) ? $validated['purchase_date'] : now(),
-                'purchase_price' => !empty($validated['purchase_price']) ? $validated['purchase_price'] : 0,
-                'sale_price' => $validated['price'],
-                'quantity' => $validated['quantity'],
-                'attributes_and_values' => $attributeArray,
-                'payment_method_id' => $validated['payment_method_id'] ?? null,
-                'payment_reference' => $validated['payment_reference'] ?? null,
-                'payment_status' => $validated['payment_status'] ?? 'unpaid',
-                'paid_amount' => $validated['paid_amount'] ?? 0,
-                'created_by' => auth()->id(),
-            ]);
-        }
+            AuditLogger::log(
+                'updated_product',
+                __(':user updated product [:name] (SKU: :sku, Qty: :qty, Cost Price: :cost, Price: :price, VAT: :vat)', [
+                    'user' => auth()->user()->name,
+                    'name' => $this->product->name,
+                    'sku' => $this->product->sku,
+                    'qty' => $this->product->quantity,
+                    'cost' => '€' . number_format((float) $this->product->purchase_price, 2),
+                    'price' => '€' . number_format((float) $this->product->price, 2),
+                    'vat' => $this->product->is_vatable ? 'Yes' : 'No'
+                ]),
+                $this->product,
+                [
+                    'price' => $this->product->price,
+                    'purchase_price' => $this->product->purchase_price,
+                    'quantity' => $this->product->quantity
+                ]
+            );
 
-        AuditLogger::log(
-            'updated_product',
-            __(':user updated product [:name] (SKU: :sku, Qty: :qty, Cost Price: :cost, Price: :price, VAT: :vat)', [
-                'user' => auth()->user()->name,
-                'name' => $this->product->name,
-                'sku' => $this->product->sku,
-                'qty' => $this->product->quantity,
-                'cost' => '€' . number_format((float) $this->product->purchase_price, 2),
-                'price' => '€' . number_format((float) $this->product->price, 2),
-                'vat' => $this->product->is_vatable ? 'Yes' : 'No'
-            ]),
-            $this->product,
-            [
-                'price' => $this->product->price,
-                'purchase_price' => $this->product->purchase_price,
-                'quantity' => $this->product->quantity
-            ]
-        );
+        }, 3);
+        $this->mount($this->product_id);
 
         session()->flash('success', __('Product updated successfully.'));
     }
     
+    private function stockSnapshot(Product $product): array
+    {
+        return [(int) $product->quantity, $product->variations->sortBy('id')->mapWithKeys(fn ($variation) => [
+            $variation->id => (int) $variation->quantity,
+        ])->all()];
+    }
+
     public function addAttributeField() {
         $this->productAttributes[] = [
             'name' => '',
@@ -375,7 +355,6 @@ class StockEdit extends Component
             'brands' => Brand::all(),
             'suppliers' => Supplier::all(),
             'warranties' => Warranty::all(),
-            'paymentMethods' => PaymentMethod::where('is_active', true)->orderBy('sort_order')->get(),
         ]);
     }
 }

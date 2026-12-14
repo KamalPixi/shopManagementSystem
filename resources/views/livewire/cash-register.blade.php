@@ -58,7 +58,7 @@
                 </div>
 
                 @php
-                    $nonCashTotal = (float)($paymentBreakdown['card'] ?? 0) + (float)($paymentBreakdown['bank_transfer'] ?? 0) + (float)($paymentBreakdown['other'] ?? 0);
+                    $nonCashTotal = (float)($paymentBreakdown['non_cash_total'] ?? 0);
                     $totalSales = (float)($paymentBreakdown['total_sales'] ?? 0);
                 @endphp
 
@@ -75,8 +75,11 @@
                                 {{ $currencySymbol }}{{ number_format($totalSales, 2) }}
                             </div>
                             <div class="text-white-50 small" style="font-size: 0.73rem;">
-                                <i class="fa-solid fa-circle-check me-1"></i>{{ __('Total customer revenue collected across all channels') }}
+                                <i class="fa-solid fa-circle-check me-1"></i>{{ __('Total value of sales recorded in this shift') }}
                             </div>
+                            @if (($paymentBreakdown['advance'] ?? 0) > 0)
+                                <small>{{ __('Advances Applied') }} {{ $currencySymbol }}{{ number_format($paymentBreakdown['advance'], 2) }}</small>
+                            @endif
                         </div>
                     </div>
 
